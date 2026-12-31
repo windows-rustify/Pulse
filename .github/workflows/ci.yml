@@ -1,0 +1,43 @@
+name: Pulse verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 preview checks
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Source and dependency baseline
+        run: python tests/source-security.py
+      - name: Unit and boundary tests
+        run: cargo test --locked
+      - name: Release build (verification only)
+        run: cargo build --release --locked
+      - name: Native overlay smoke test
+        shell: pwsh
+        run: ./tests/windows-smoke.ps1
+      - name: Record executable size
+        shell: pwsh
+        run: |
+          $size = (Get-Item target/release/pulse.exe).Length
+          Write-Host "Release executable: $size bytes"
+          "Release executable: $size bytes" >> $env:GITHUB_STEP_SUMMARY
