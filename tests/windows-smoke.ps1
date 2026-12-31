@@ -20,6 +20,7 @@ public static class NativePulseTest {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -65,7 +66,9 @@ try {
     $height = [Math]::Min([Math]::Min($screenHeight, $width), [Math]::Floor((24 * $scale + 48) / 96))
     $expandedWidth = [Math]::Min($screenWidth, [Math]::Floor((276 * $scale + 48) / 96))
     $expandedHeight = [Math]::Min([Math]::Min($screenHeight, $expandedWidth), [Math]::Floor((36 * $scale + 48) / 96))
-    $gap = [Math]::Min($screenHeight - $expandedHeight, [Math]::Floor((4 * $scale + 48) / 96))
+    $maxWidth = [Math]::Min($screenWidth, [Math]::Floor((344 * $scale + 48) / 96))
+    $maxHeight = [Math]::Min([Math]::Min($screenHeight, $maxWidth), [Math]::Floor((46 * $scale + 48) / 96))
+    $gap = [Math]::Min($screenHeight - $maxHeight, [Math]::Floor((4 * $scale + 48) / 96))
     Assert-True (($rect.Right - $rect.Left) -eq $width) 'Incorrect capsule width.'
     Assert-True (($rect.Bottom - $rect.Top) -eq $height) 'Incorrect capsule height.'
     Assert-True ($rect.Left -eq [Math]::Floor(($screenWidth - $width) / 2)) 'Capsule is not centred.'
@@ -76,6 +79,41 @@ try {
     Assert-True ($second.ExitCode -eq 0) 'Second instance exited with an error.'
     Assert-True (-not $process.HasExited) 'First instance unexpectedly exited.'
     Write-Host "PASS: passive styles, focus, primary-screen layout, single instance. DPI: $dpi"
+
+    # Send the overlay's pointer-free brightness notification (no OS setting
+    # change or hardware simulation). Baseline + changed value guarantees a
+    # transient activity even on headless CI. Sample the real HWND geometry.
+    $brightnessMessage = 0x8004
+    Assert-True ([NativePulseTest]::PostMessageW($hwnd, $brightnessMessage, [UIntPtr]10, [IntPtr]::Zero)) 'Could not post brightness baseline.'
+    Assert-True ([NativePulseTest]::PostMessageW($hwnd, $brightnessMessage, [UIntPtr]60, [IntPtr]::Zero)) 'Could not post brightness change.'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $sample = New-Object NativePulseTest+Rect
+    $openingIntermediate = $false
+    $closingIntermediate = $false
+    $settledOpen = $false
+    $settledClosed = $false
+    while ($clock.ElapsedMilliseconds -lt 3200) {
+        Assert-True ([NativePulseTest]::GetWindowRect($hwnd, [ref]$sample)) 'Cannot read animated bounds.'
+        $w = $sample.Right - $sample.Left
+        $h = $sample.Bottom - $sample.Top
+        Assert-True ($sample.Top -eq $gap) 'Animated frame moved the top anchor.'
+        Assert-True ($sample.Left -eq [Math]::Floor(($screenWidth - $w) / 2)) 'Animated frame is not centred.'
+        Assert-True ($w -ge $width -and $h -ge $height) 'Animation shrank the reserved resting capsule.'
+        if ($w -gt $width -and $w -lt $expandedWidth) {
+            if ($clock.ElapsedMilliseconds -lt 1000) { $openingIntermediate = $true }
+            elseif ($settledOpen) { $closingIntermediate = $true }
+        }
+        if ($clock.ElapsedMilliseconds -gt 450 -and $clock.ElapsedMilliseconds -lt 1500 -and $w -eq $expandedWidth -and $h -eq $expandedHeight) {
+            $settledOpen = $true
+        }
+        if ($settledOpen -and $closingIntermediate -and $w -eq $width -and $h -eq $height) {
+            $settledClosed = $true
+            break
+        }
+        Start-Sleep -Milliseconds 5
+    }
+    Assert-True ($openingIntermediate -and $settledOpen -and $closingIntermediate -and $settledClosed) 'Animation did not show intermediate opening/closing bounds and exact resting sizes.'
+    Write-Host 'PASS: native animated opening and closing, fixed top anchor, centering and exact settled bounds.'
 
     if ($VolumeInteractive) {
         Write-Host 'Change the Windows master volume now using your volume keys or Quick Settings.'

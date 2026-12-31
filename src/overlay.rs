@@ -6,7 +6,7 @@ mod system;
 
 use audio::{AudioMonitor, WM_AUDIO_DEVICE, WM_AUDIO_VOLUME};
 use media::{MediaWatch, WM_MEDIA};
-use pulse::{Activity, Layout, Popup, VOLUME_HOLD_MS};
+use pulse::{Activity, ContentMotion, Layout, Popup, ResizeMotion, RESIZE_FRAME_MS, VOLUME_HOLD_MS};
 use std::{
     ffi::c_void,
     io,
@@ -253,7 +253,23 @@ impl Drop for Surface {
     }
 }
 
-fn resolve_layout(hwnd: Hwnd, activity: &Activity) -> io::Result<Layout> {
+#[derive(Clone, Copy)]
+struct Viewport {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    dpi: u32,
+}
+
+impl Viewport {
+    fn layout(self, dimensions: (f64, f64)) -> io::Result<Layout> {
+        Layout::for_motion(self.left, self.top, self.right, self.bottom, self.dpi, dimensions)
+            .ok_or_else(|| io::Error::other("Invalid monitor layout"))
+    }
+}
+
+fn resolve_viewport(hwnd: Hwnd) -> io::Result<Viewport> {
     // SAFETY: hwnd is a live, same-thread window supplied by run/window_proc.
     // All native structures use C layouts, and out-pointers refer to initialized
     // storage. Layout bounds cap the DIB allocation and byte count.
@@ -270,25 +286,13 @@ fn resolve_layout(hwnd: Hwnd, activity: &Activity) -> io::Result<Layout> {
         };
         checked(GetMonitorInfoW(primary, &mut info))?;
         let r = info.monitor;
-        Layout::for_activity(
-            r.left,
-            r.top,
-            r.right,
-            r.bottom,
-            GetDpiForWindow(hwnd),
-            activity,
-        )
-        .ok_or_else(|| io::Error::other("Invalid monitor layout"))
+        Ok(Viewport { left: r.left, top: r.top, right: r.right, bottom: r.bottom, dpi: GetDpiForWindow(hwnd) })
     }
 }
 
-fn upload(hwnd: Hwnd, layout: Layout, activity: &Activity, frame: u8) -> io::Result<()> {
+fn upload(hwnd: Hwnd, layout: Layout, pixels: &[u32]) -> io::Result<()> {
     // SAFETY: the layout is validated by the renderer and all GDI data is local.
     unsafe {
-        let pixels = activity
-            .render(layout, frame)
-            .ok_or_else(|| io::Error::other("Invalid capsule size"))?;
-
         let dc = CreateCompatibleDC(NULL);
         if dc.is_null() {
             return Err(io::Error::last_os_error());
@@ -350,10 +354,34 @@ fn upload(hwnd: Hwnd, layout: Layout, activity: &Activity, frame: u8) -> io::Res
     }
 }
 
-fn refresh(hwnd: Hwnd, activity: &Activity, frame: u8) -> io::Result<Layout> {
-    let layout = resolve_layout(hwnd, activity)?;
-    upload(hwnd, layout, activity, frame)?;
-    Ok(layout)
+struct Presentation {
+    viewport: Viewport,
+    resize: ResizeMotion,
+    content: ContentMotion,
+    next_frame: Option<Instant>,
+}
+
+impl Presentation {
+    fn new(hwnd: Hwnd, activity: &Activity, now: Instant) -> io::Result<Self> {
+        Ok(Self {
+            viewport: resolve_viewport(hwnd)?,
+            resize: ResizeMotion::new(activity.dimensions(), now),
+            content: ContentMotion::new(activity.clone(), now),
+            next_frame: None,
+        })
+    }
+
+    fn draw(&mut self, hwnd: Hwnd, activity: &Activity, frame: u8, now: Instant) -> io::Result<()> {
+        self.resize.retarget(activity.dimensions(), now);
+        self.content.retarget(activity, now);
+        let layout = self.viewport.layout(self.resize.dimensions(now))?;
+        let pixels = self.content.render(layout, frame, now)
+            .ok_or_else(|| io::Error::other("Invalid capsule size"))?;
+        upload(hwnd, layout, &pixels)?;
+        self.next_frame = (self.resize.active(now) || self.content.active(now))
+            .then(|| now + Duration::from_millis(RESIZE_FRAME_MS));
+        Ok(())
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -440,7 +468,10 @@ pub fn run() -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if let Err(error) = refresh(hwnd, &Activity::default(), 0) {
+        let now = Instant::now();
+        let idle = Activity::default();
+        let initial = Presentation::new(hwnd, &idle, now).and_then(|mut display| display.draw(hwnd, &idle, 0, now));
+        if let Err(error) = initial {
             DestroyWindow(hwnd);
             return Err(error);
         }
@@ -454,8 +485,8 @@ pub fn run() -> io::Result<()> {
 }
 
 /// Block on native messages, registry notification handles, or a UI deadline.
-/// Music frames are the only periodic presentation work, and the deadline is
-/// disabled the instant playback stops. No periodic device or media queries.
+/// Short resize/content deadlines run only during transitions. The 8-fps
+/// music deadline is disabled when playback stops. Neither queries the OS.
 fn message_loop(hwnd: Hwnd) -> io::Result<()> {
     let mut audio = AudioMonitor::new(hwnd).ok();
     let _brightness = BrightnessSubscription::new(hwnd);
@@ -464,12 +495,11 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
     let mut privacy = PrivacyWatch::new();
     let media = MediaWatch::start(hwnd);
     let mut activity = Activity::default();
-    let mut layout = resolve_layout(hwnd, &activity)?;
+    let mut display = Presentation::new(hwnd, &activity, Instant::now())?;
+    let mut dirty = false;
     if let Some(watch) = privacy.as_ref() {
         activity.privacy = watch.snapshot();
-        if activity.privacy.active() {
-            layout = refresh(hwnd, &activity, 0)?;
-        }
+        dirty = activity.privacy.active();
     }
     let mut deadline: Option<Instant> = None;
     let mut animation: Option<Instant> = None;
@@ -480,13 +510,10 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
         let mut msg: Message = std::mem::zeroed();
         loop {
             let now = Instant::now();
-            let mut dirty = false;
-            let mut relayout = false;
             if deadline.is_some_and(|until| now >= until) {
                 deadline = None;
                 activity.popup = None;
                 dirty = true;
-                relayout = true;
             }
             if animation.is_some_and(|until| now >= until) {
                 frame = frame.wrapping_add(1);
@@ -495,12 +522,9 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                     .then(|| now + Duration::from_millis(FRAME_MS));
                 dirty = true;
             }
-            if dirty {
-                if relayout {
-                    layout = refresh(hwnd, &activity, frame)?;
-                } else {
-                    upload(hwnd, layout, &activity, frame)?;
-                }
+            if dirty || display.next_frame.is_some_and(|until| now >= until) {
+                display.draw(hwnd, &activity, frame, now)?;
+                dirty = false;
             }
             if PeekMessageW(&mut msg, NULL, 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
@@ -538,7 +562,7 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                                 if matches!(activity.popup, Some(Popup::Volume(_))) {
                                     activity.popup = None;
                                     deadline = None;
-                                    layout = refresh(hwnd, &activity, frame)?;
+                                    dirty = true;
                                 }
                             }
                             continue;
@@ -556,12 +580,14 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                                     animation = None;
                                     frame = 0;
                                 }
-                                layout = refresh(hwnd, &activity, frame)?;
+                                dirty = true;
                             }
                             continue;
                         }
                         WM_REFRESH => {
-                            layout = refresh(hwnd, &activity, frame)?;
+                            // Only display/DPI/settings notifications query the monitor.
+                            display.viewport = resolve_viewport(hwnd)?;
+                            dirty = true;
                             continue;
                         }
                         _ => {
@@ -572,7 +598,7 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                     if let Some(popup) = popup {
                         activity.popup = Some(popup);
                         deadline = Some(Instant::now() + Duration::from_millis(VOLUME_HOLD_MS));
-                        layout = refresh(hwnd, &activity, frame)?;
+                        dirty = true;
                     }
                     continue;
                 }
@@ -580,10 +606,7 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                 continue;
             }
 
-            let next = match (deadline, animation) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let next = [deadline, animation, display.next_frame].into_iter().flatten().min();
             let timeout = next.map_or(INFINITE, |until| {
                 let remaining = until.saturating_duration_since(Instant::now());
                 remaining
@@ -618,7 +641,7 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                 };
                 if activity.privacy != next {
                     activity.privacy = next;
-                    layout = refresh(hwnd, &activity, frame)?;
+                    dirty = true;
                 }
             }
         }

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod activity;
+mod motion;
+pub use motion::{ContentMotion, ResizeMotion, RESIZE_DURATION_MS, RESIZE_FRAME_MS};
 pub use activity::{Activity, Artwork, LockKey, Popup, Privacy, ART_SIZE};
 
 pub const TITLE_BAR_DIP: u32 = 32;
@@ -13,6 +15,9 @@ pub const VOLUME_HEIGHT_DIP: u32 = HEIGHT_DIP * 3 / 2;
 pub const VOLUME_HOLD_MS: u64 = 1800;
 pub const MAX_WIDTH_DIP: u32 = 332;
 pub const LOCK_HEIGHT_DIP: u32 = 44;
+// Small bounded headroom for the elastic transition, not resting dimensions.
+pub const MAX_ANIM_WIDTH_DIP: u32 = 344;
+pub const MAX_ANIM_HEIGHT_DIP: u32 = 46;
 const BASE_DPI: u32 = 96;
 const MAX_DPI: u32 = 768;
 
@@ -70,7 +75,7 @@ impl Layout {
         } else {
             (WIDTH_DIP, HEIGHT_DIP)
         };
-        Self::with_dimensions(left, top, right, bottom, dpi, dimensions)
+        Self::for_motion(left, top, right, bottom, dpi, (f64::from(dimensions.0), f64::from(dimensions.1)))
     }
 
     pub fn for_activity(
@@ -81,26 +86,27 @@ impl Layout {
         dpi: u32,
         activity: &Activity,
     ) -> Option<Self> {
-        Self::with_dimensions(left, top, right, bottom, dpi, activity.dimensions())
+        let (width, height) = activity.dimensions();
+        Self::for_motion(left, top, right, bottom, dpi, (f64::from(width), f64::from(height)))
     }
 
-    fn with_dimensions(
+    pub fn for_motion(
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
         dpi: u32,
-        dimensions: (u32, u32),
+        dimensions: (f64, f64),
     ) -> Option<Self> {
         let screen_width = i64::from(right) - i64::from(left);
         let screen_height = i64::from(bottom) - i64::from(top);
-        if screen_width < 3 || screen_height < 3 || dpi == 0 {
+        if screen_width < 3 || screen_height < 3 || dpi == 0 || !dimensions.0.is_finite() || !dimensions.1.is_finite() {
             return None;
         }
         let dpi = dpi.min(MAX_DPI);
         let scale = |v: u32| (v * dpi + BASE_DPI / 2) / BASE_DPI;
-        let expanded_width = i64::from(scale(MAX_WIDTH_DIP).max(2)).min(screen_width);
-        let expanded_height = i64::from(scale(LOCK_HEIGHT_DIP).max(2))
+        let expanded_width = i64::from(scale(MAX_ANIM_WIDTH_DIP).max(2)).min(screen_width);
+        let expanded_height = i64::from(scale(MAX_ANIM_HEIGHT_DIP).max(2))
             .min(expanded_width)
             .min(screen_height);
         let idle_width = i64::from(scale(WIDTH_DIP).max(2)).min(expanded_width);
@@ -108,8 +114,9 @@ impl Layout {
             .min(idle_width)
             .min(expanded_height);
         let gap = i64::from(scale(TOP_GAP_DIP)).min(screen_height - expanded_height);
-        let width = i64::from(scale(dimensions.0).max(2)).min(expanded_width);
-        let height = i64::from(scale(dimensions.1).max(2))
+        let scale_fraction = |v: f64| (v * f64::from(dpi) / f64::from(BASE_DPI)).round() as u32;
+        let width = i64::from(scale_fraction(dimensions.0.clamp(f64::from(WIDTH_DIP), f64::from(MAX_ANIM_WIDTH_DIP))).max(2)).min(expanded_width);
+        let height = i64::from(scale_fraction(dimensions.1.clamp(f64::from(HEIGHT_DIP), f64::from(MAX_ANIM_HEIGHT_DIP))).max(2))
             .min(width)
             .min(expanded_height);
         Some(Self {
@@ -133,8 +140,8 @@ impl Layout {
             || self.idle_height > height
             || self.idle_width == 0
             || self.idle_width > width
-            || width > MAX_WIDTH_DIP * MAX_DPI / BASE_DPI
-            || height > LOCK_HEIGHT_DIP * MAX_DPI / BASE_DPI
+            || width > MAX_ANIM_WIDTH_DIP * MAX_DPI / BASE_DPI
+            || height > MAX_ANIM_HEIGHT_DIP * MAX_DPI / BASE_DPI
         {
             return None;
         }

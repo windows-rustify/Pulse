@@ -1,6 +1,6 @@
 # Winova Pulse
 
-A passive native Rust overlay for Windows 11 (development preview v0.3.0).
+A passive native Rust overlay for Windows 11 (development preview v0.4.0).
 The empty central capsule is always black, centred on the primary screen with
 a fixed 4-DIP top gap. No taskbar entry, tray icon, focus, interaction, console,
 installation or automatic startup.
@@ -16,6 +16,12 @@ installation or automatic startup.
 | Music | 276 × 24 DIPs; supplied album thumbnail left; decorative animated bars right |
 | Camera / microphone | 240 × 24 DIPs; green / orange dots on the right |
 | Music and privacy together | 332 × 24 DIPs; both groups visible without overlap |
+
+Every activity resize uses a time-based, lightly elastic spring (up to 320 ms),
+with a 16 ms frame deadline only while transitioning. Width and height move
+independently, and a new event retargets from the current position and velocity.
+The resting bounds never shrink; content crossfades over 120 ms. The monitor
+geometry is cached during frames and only refreshed on display/settings events.
 
 The latest transient notification replaces the previous one and closes after
 1.8 seconds without a change. Persistent activities remain until their event
@@ -49,8 +55,8 @@ pixels and rounded to physical pixels for DPI.
   a best-effort Windows implementation detail, not a guaranteed security
   indicator; Windows' own indicators remain authoritative.
 - Idle waits indefinitely for messages or registry notifications. The only
-  scheduled work is an inactivity timeout and the 8-fps media animation while
-  music is active. No system status is periodically queried by that animation.
+  scheduled work is an inactivity timeout, short resize/content transitions at
+  roughly 60 fps, and the 8-fps media animation while music is active. No system status is periodically queried by that animation.
 
 ## Build
 
