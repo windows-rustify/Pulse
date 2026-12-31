@@ -1,6 +1,9 @@
 //! Platform-independent layout, volume state, and capsule rasterization.
 #![forbid(unsafe_code)]
 
+mod activity;
+pub use activity::{Activity, Artwork, LockKey, Popup, Privacy, ART_SIZE};
+
 pub const TITLE_BAR_DIP: u32 = 32;
 pub const WIDTH_DIP: u32 = 184;
 pub const HEIGHT_DIP: u32 = 24;
@@ -8,6 +11,8 @@ pub const TOP_GAP_DIP: u32 = (TITLE_BAR_DIP - HEIGHT_DIP) / 2;
 pub const VOLUME_WIDTH_DIP: u32 = WIDTH_DIP * 3 / 2;
 pub const VOLUME_HEIGHT_DIP: u32 = HEIGHT_DIP * 3 / 2;
 pub const VOLUME_HOLD_MS: u64 = 1800;
+pub const MAX_WIDTH_DIP: u32 = 332;
+pub const LOCK_HEIGHT_DIP: u32 = 44;
 const BASE_DPI: u32 = 96;
 const MAX_DPI: u32 = 768;
 
@@ -45,6 +50,7 @@ pub struct Layout {
     pub height: u32,
     /// The volume bar must remain strictly below this resting height.
     pub idle_height: u32,
+    pub idle_width: u32,
 }
 
 impl Layout {
@@ -59,6 +65,33 @@ impl Layout {
         dpi: u32,
         expanded: bool,
     ) -> Option<Self> {
+        let dimensions = if expanded {
+            (VOLUME_WIDTH_DIP, VOLUME_HEIGHT_DIP)
+        } else {
+            (WIDTH_DIP, HEIGHT_DIP)
+        };
+        Self::with_dimensions(left, top, right, bottom, dpi, dimensions)
+    }
+
+    pub fn for_activity(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        dpi: u32,
+        activity: &Activity,
+    ) -> Option<Self> {
+        Self::with_dimensions(left, top, right, bottom, dpi, activity.dimensions())
+    }
+
+    fn with_dimensions(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        dpi: u32,
+        dimensions: (u32, u32),
+    ) -> Option<Self> {
         let screen_width = i64::from(right) - i64::from(left);
         let screen_height = i64::from(bottom) - i64::from(top);
         if screen_width < 3 || screen_height < 3 || dpi == 0 {
@@ -66,8 +99,8 @@ impl Layout {
         }
         let dpi = dpi.min(MAX_DPI);
         let scale = |v: u32| (v * dpi + BASE_DPI / 2) / BASE_DPI;
-        let expanded_width = i64::from(scale(VOLUME_WIDTH_DIP).max(2)).min(screen_width);
-        let expanded_height = i64::from(scale(VOLUME_HEIGHT_DIP).max(2))
+        let expanded_width = i64::from(scale(MAX_WIDTH_DIP).max(2)).min(screen_width);
+        let expanded_height = i64::from(scale(LOCK_HEIGHT_DIP).max(2))
             .min(expanded_width)
             .min(screen_height);
         let idle_width = i64::from(scale(WIDTH_DIP).max(2)).min(expanded_width);
@@ -75,17 +108,17 @@ impl Layout {
             .min(idle_width)
             .min(expanded_height);
         let gap = i64::from(scale(TOP_GAP_DIP)).min(screen_height - expanded_height);
-        let (width, height) = if expanded {
-            (expanded_width, expanded_height)
-        } else {
-            (idle_width, idle_height)
-        };
+        let width = i64::from(scale(dimensions.0).max(2)).min(expanded_width);
+        let height = i64::from(scale(dimensions.1).max(2))
+            .min(width)
+            .min(expanded_height);
         Some(Self {
             x: i32::try_from(i64::from(left) + (screen_width - width) / 2).ok()?,
             y: i32::try_from(i64::from(top) + gap).ok()?,
             width: width as u32,
             height: height as u32,
-            idle_height: idle_height as u32,
+            idle_height: idle_height.min(height) as u32,
+            idle_width: idle_width.min(width) as u32,
         })
     }
 
@@ -98,8 +131,10 @@ impl Layout {
             || height > width
             || self.idle_height == 0
             || self.idle_height > height
-            || width > VOLUME_WIDTH_DIP * MAX_DPI / BASE_DPI
-            || height > VOLUME_HEIGHT_DIP * MAX_DPI / BASE_DPI
+            || self.idle_width == 0
+            || self.idle_width > width
+            || width > MAX_WIDTH_DIP * MAX_DPI / BASE_DPI
+            || height > LOCK_HEIGHT_DIP * MAX_DPI / BASE_DPI
         {
             return None;
         }
@@ -159,15 +194,23 @@ fn draw_capsule(
     let far_y = i64::from(height) * 8 - radius;
     for y in 0..height {
         for x in 0..width {
+            let px0 = i64::from(x) * 8;
+            let py0 = i64::from(y) * 8;
             let mut covered = 0u32;
-            for sy in [1, 3, 5, 7] {
-                for sx in [1, 3, 5, 7] {
-                    let px = i64::from(x) * 8 + sx;
-                    let py = i64::from(y) * 8 + sy;
-                    let dx = px - px.clamp(radius, far_x);
-                    let dy = py - py.clamp(radius, far_y);
-                    if dx * dx + dy * dy <= radius * radius {
-                        covered += 1;
+            if (px0 >= radius && px0 + 8 <= far_x)
+                || (py0 >= radius && py0 + 8 <= far_y)
+            {
+                covered = 16;
+            } else {
+                for sy in [1, 3, 5, 7] {
+                    for sx in [1, 3, 5, 7] {
+                        let px = i64::from(x) * 8 + sx;
+                        let py = i64::from(y) * 8 + sy;
+                        let dx = px - px.clamp(radius, far_x);
+                        let dy = py - py.clamp(radius, far_y);
+                        if dx * dx + dy * dy <= radius * radius {
+                            covered += 1;
+                        }
                     }
                 }
             }
@@ -282,6 +325,7 @@ mod tests {
                 width,
                 height,
                 idle_height: height,
+                idle_width: width,
             }
             .rasterize(None)
             .is_none());

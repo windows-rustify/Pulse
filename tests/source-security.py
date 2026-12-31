@@ -5,10 +5,26 @@ import tomllib
 
 root = Path(__file__).resolve().parents[1]
 manifest = tomllib.loads((root / "Cargo.toml").read_text())
-for section in ("dependencies", "build-dependencies", "dev-dependencies", "target"):
+# Official Windows SDK Rust projection only; locked dependency closure copied
+# from the Winova Calculator's existing 0.101.0 dependency set.
+for section in ("dependencies", "build-dependencies", "dev-dependencies"):
     assert not manifest.get(section), f"Unexpected dependency section: {section}"
+assert set(manifest["target"]) == {"cfg(windows)"}
+native = manifest["target"]["cfg(windows)"]["dependencies"]
+assert set(native) == {"windows"} and native["windows"]["version"] == "=0.101.0"
+assert set(native["windows"]["features"]) == {"Foundation", "Media", "Media_Control", "Storage_Streams", "Graphics_Imaging"}
 lock = tomllib.loads((root / "Cargo.lock").read_text())
-assert [p["name"] for p in lock["package"]] == ["pulse"], "Unexpected locked dependency"
+allowed = {
+    "pulse", "windows", "windows-core", "windows-collections", "windows-future",
+    "windows-numerics", "windows-reference", "windows-time", "windows-threading",
+    "windows-link", "windows-result", "windows-strings", "windows-implement",
+    "windows-interface", "proc-macro2", "quote", "syn", "unicode-ident",
+}
+assert {p["name"] for p in lock["package"]} == allowed
+for package in lock["package"]:
+    if package["name"] != "pulse":
+        assert package["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+        assert re.fullmatch(r"[0-9a-f]{64}", package["checksum"])
 
 source = "\n".join(p.read_text() for p in (root / "src").rglob("*.rs"))
 for forbidden in (
@@ -37,4 +53,4 @@ for path in root.rglob("*"):
     assert not any(re.search(pattern, content) for pattern in patterns), (
         f"Possible secret found in {path.relative_to(root)}"
     )
-print("PASS: no third-party dependencies, unexpected native capabilities, or targeted secret matches.")
+print("PASS: locked official Windows projection only; no unexpected native capabilities, or targeted secret matches.")

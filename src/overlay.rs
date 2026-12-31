@@ -1,9 +1,13 @@
 //! Native layered window. Core Audio lives in the child audio module; its
 //! callbacks only post messages. All window rendering occurs on the GUI thread.
 mod audio;
+mod media;
+mod system;
 
 use audio::{AudioMonitor, WM_AUDIO_DEVICE, WM_AUDIO_VOLUME};
-use pulse::{Layout, VolumeLevel, VOLUME_HOLD_MS};
+use media::{MediaWatch, WM_MEDIA};
+use pulse::{Activity, Layout, Popup, VOLUME_HOLD_MS};
+use system::{BrightnessSubscription, Locks, PrivacyWatch, WM_BRIGHTNESS, WM_INPUT, WM_POWERBROADCAST};
 use std::{
     ffi::c_void,
     io,
@@ -46,6 +50,7 @@ const QS_ALLINPUT: u32 = 0x04ff;
 const MWMO_INPUTAVAILABLE: u32 = 4;
 const WAIT_FAILED: u32 = 0xffff_ffff;
 const INFINITE: u32 = 0xffff_ffff;
+const FRAME_MS: u64 = 125;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -246,7 +251,7 @@ impl Drop for Surface {
     }
 }
 
-fn refresh(hwnd: Hwnd, volume: Option<VolumeLevel>) -> io::Result<()> {
+fn resolve_layout(hwnd: Hwnd, activity: &Activity) -> io::Result<Layout> {
     // SAFETY: hwnd is a live, same-thread window supplied by run/window_proc.
     // All native structures use C layouts, and out-pointers refer to initialized
     // storage. Layout bounds cap the DIB allocation and byte count.
@@ -263,17 +268,23 @@ fn refresh(hwnd: Hwnd, volume: Option<VolumeLevel>) -> io::Result<()> {
         };
         checked(GetMonitorInfoW(primary, &mut info))?;
         let r = info.monitor;
-        let layout = Layout::for_monitor(
+        Layout::for_activity(
             r.left,
             r.top,
             r.right,
             r.bottom,
             GetDpiForWindow(hwnd),
-            volume.is_some(),
+            activity,
         )
-        .ok_or_else(|| io::Error::other("Invalid monitor layout"))?;
-        let pixels = layout
-            .rasterize(volume)
+        .ok_or_else(|| io::Error::other("Invalid monitor layout"))
+    }
+}
+
+fn upload(hwnd: Hwnd, layout: Layout, activity: &Activity, frame: u8) -> io::Result<()> {
+    // SAFETY: the layout is validated by the renderer and all GDI data is local.
+    unsafe {
+        let pixels = activity
+            .render(layout, frame)
             .ok_or_else(|| io::Error::other("Invalid capsule size"))?;
 
         let dc = CreateCompatibleDC(NULL);
@@ -337,6 +348,12 @@ fn refresh(hwnd: Hwnd, volume: Option<VolumeLevel>) -> io::Result<()> {
     }
 }
 
+fn refresh(hwnd: Hwnd, activity: &Activity, frame: u8) -> io::Result<Layout> {
+    let layout = resolve_layout(hwnd, activity)?;
+    upload(hwnd, layout, activity, frame)?;
+    Ok(layout)
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: Hwnd,
     msg: u32,
@@ -351,6 +368,10 @@ unsafe extern "system" fn window_proc(
             // notification synchronously. Deferring avoids recursive rendering.
             unsafe { PostMessageW(hwnd, WM_REFRESH, 0, 0) };
             0
+        }
+        WM_POWERBROADCAST => {
+            unsafe { system::power_message(hwnd, wparam, lparam) };
+            1
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
@@ -417,7 +438,7 @@ pub fn run() -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if let Err(error) = refresh(hwnd, None) {
+        if let Err(error) = refresh(hwnd, &Activity::default(), 0) {
             DestroyWindow(hwnd);
             return Err(error);
         }
@@ -430,23 +451,52 @@ pub fn run() -> io::Result<()> {
     }
 }
 
-/// Blocking event loop. While idle, wait indefinitely. When expanded, wait
-/// only until the inactivity deadline or the next Windows message. There is
-/// no polling timer, no fixed-rate rendering, and no keyboard hook.
+/// Block on native messages, registry notification handles, or a UI deadline.
+/// Music frames are the only periodic presentation work, and the deadline is
+/// disabled the instant playback stops. No periodic device or media queries.
 fn message_loop(hwnd: Hwnd) -> io::Result<()> {
     let mut audio = AudioMonitor::new(hwnd).ok();
-    let mut volume = None;
+    let _brightness = BrightnessSubscription::new(hwnd);
+    let mut brightness_baseline = None;
+    let mut locks = Locks::new(hwnd);
+    let mut privacy = PrivacyWatch::new();
+    let media = MediaWatch::start(hwnd);
+    let mut activity = Activity::default();
+    let mut layout = resolve_layout(hwnd, &activity)?;
+    if let Some(watch) = privacy.as_ref() {
+        activity.privacy = watch.snapshot();
+        if activity.privacy.active() {
+            layout = refresh(hwnd, &activity, 0)?;
+        }
+    }
     let mut deadline: Option<Instant> = None;
-    // SAFETY: the MSG structure is POD with a C-compatible layout, and all
-    // native window and COM operations remain on this thread.
+    let mut animation: Option<Instant> = None;
+    let mut frame = 0u8;
+    // SAFETY: only the GUI thread owns window and registry handles; messages
+    // carry scalar signals. The optional wait handle is valid for the wait.
     unsafe {
         let mut msg: Message = std::mem::zeroed();
         loop {
             let now = Instant::now();
+            let mut dirty = false;
+            let mut relayout = false;
             if deadline.is_some_and(|until| now >= until) {
                 deadline = None;
-                volume = None;
-                refresh(hwnd, volume)?;
+                activity.popup = None;
+                dirty = true;
+                relayout = true;
+            }
+            if animation.is_some_and(|until| now >= until) {
+                frame = frame.wrapping_add(1);
+                animation = activity.music.then(|| now + Duration::from_millis(FRAME_MS));
+                dirty = true;
+            }
+            if dirty {
+                if relayout {
+                    layout = refresh(hwnd, &activity, frame)?;
+                } else {
+                    upload(hwnd, layout, &activity, frame)?;
+                }
             }
             if PeekMessageW(&mut msg, NULL, 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
@@ -457,58 +507,102 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                     };
                 }
                 if msg.hwnd == hwnd {
-                    match msg.message {
-                        WM_AUDIO_VOLUME => {
-                            if let Some(level) = audio
-                                .as_mut()
-                                .and_then(|monitor| monitor.changed(msg.wparam))
-                            {
-                                volume = Some(level);
-                                deadline =
-                                    Some(Instant::now() + Duration::from_millis(VOLUME_HOLD_MS));
-                                refresh(hwnd, volume)?;
-                            }
-                            continue;
+                    let popup = match msg.message {
+                        WM_AUDIO_VOLUME => audio
+                            .as_mut()
+                            .and_then(|monitor| monitor.changed(msg.wparam))
+                            .map(Popup::Volume),
+                        WM_BRIGHTNESS if msg.wparam <= 100 => {
+                            let value = msg.wparam as u8;
+                            let old = brightness_baseline.replace(value);
+                            // Registration delivers an initial value; don't pop on launch.
+                            old.filter(|old| *old != value).map(|_| Popup::Brightness(value))
+                        }
+                        WM_INPUT => {
+                            let result = locks.as_mut()
+                                .and_then(|keys| keys.input(msg.lparam as Handle))
+                                .map(|(key, on)| Popup::Lock(key, on));
+                            // DefWindowProc performs required raw input cleanup.
+                            DispatchMessageW(&msg);
+                            result
                         }
                         WM_AUDIO_DEVICE => {
                             if let Some(monitor) = audio.as_mut() {
                                 monitor.rebind();
-                                // Never carry the old output's level onto the new device.
-                                if volume.take().is_some() {
+                                if matches!(activity.popup, Some(Popup::Volume(_))) {
+                                    activity.popup = None;
                                     deadline = None;
-                                    refresh(hwnd, None)?;
+                                    layout = refresh(hwnd, &activity, frame)?;
                                 }
                             }
                             continue;
                         }
-                        WM_REFRESH => {
-                            refresh(hwnd, volume)?;
+                        WM_MEDIA => {
+                            if let Some(snapshot) = media.as_ref().and_then(MediaWatch::take) {
+                                let was_playing = activity.music;
+                                activity.music = snapshot.playing;
+                                activity.artwork = snapshot.artwork;
+                                if activity.music && !was_playing {
+                                    frame = 0;
+                                    animation = Some(Instant::now() + Duration::from_millis(FRAME_MS));
+                                } else if !activity.music {
+                                    animation = None;
+                                    frame = 0;
+                                }
+                                layout = refresh(hwnd, &activity, frame)?;
+                            }
                             continue;
                         }
-                        _ => {}
+                        WM_REFRESH => {
+                            layout = refresh(hwnd, &activity, frame)?;
+                            continue;
+                        }
+                        _ => {
+                            DispatchMessageW(&msg);
+                            continue;
+                        }
+                    };
+                    if let Some(popup) = popup {
+                        activity.popup = Some(popup);
+                        deadline = Some(Instant::now() + Duration::from_millis(VOLUME_HOLD_MS));
+                        layout = refresh(hwnd, &activity, frame)?;
                     }
+                    continue;
                 }
                 DispatchMessageW(&msg);
                 continue;
             }
 
-            let timeout = deadline.map_or(INFINITE, |until| {
-                // Round up so a sub-millisecond remainder cannot busy-spin.
+            let next = match (deadline, animation) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let timeout = next.map_or(INFINITE, |until| {
                 let remaining = until.saturating_duration_since(Instant::now());
-                remaining
-                    .as_millis()
-                    .saturating_add(1)
-                    .min(u128::from(u32::MAX - 1)) as u32
+                remaining.as_millis().saturating_add(1).min(u128::from(u32::MAX - 1)) as u32
             });
-            if MsgWaitForMultipleObjectsEx(
-                0,
-                ptr::null(),
-                timeout,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            ) == WAIT_FAILED
-            {
+            let handle = privacy.as_ref().map_or(NULL, PrivacyWatch::handle);
+            let count = (!handle.is_null()) as u32;
+            let handles: *const Handle = if count == 0 { ptr::null() } else { &handle };
+            let result = MsgWaitForMultipleObjectsEx(
+                count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+            );
+            if result == WAIT_FAILED {
                 return Err(io::Error::last_os_error());
+            }
+            if count == 1 && result == 0 {
+                // A completed registry subscription is rearmed before reading,
+                // so changes racing the snapshot signal the next wait.
+                let next = if privacy.as_ref().is_some_and(PrivacyWatch::arm) {
+                    privacy.as_ref().map(PrivacyWatch::snapshot).unwrap_or_default()
+                } else {
+                    privacy = None;
+                    pulse::Privacy::default()
+                };
+                if activity.privacy != next {
+                    activity.privacy = next;
+                    layout = refresh(hwnd, &activity, frame)?;
+                }
             }
         }
     }

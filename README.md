@@ -1,64 +1,75 @@
 # Winova Pulse
 
-A small, standalone Rust desktop overlay for Windows. Development preview
-**v0.2.0** presents a black resting capsule and a transient system master-volume
-progress bar. It is an original optional desktop component, not a replacement
-for a Windows application.
+A passive native Rust overlay for Windows 11 (development preview v0.3.0).
+The empty central capsule is always black, centred on the primary screen with
+a fixed 4-DIP top gap. No taskbar entry, tray icon, focus, interaction, console,
+installation or automatic startup.
 
-## Behaviour
+## Activity states
 
-- Resting capsule: 184 × 24 device-independent pixels, centred horizontally
-  within the primary monitor's top 32-DIP Windows 11 title-bar reference area
-  (4 DIPs from the top of the screen).
-- On a change to the default playback device's master volume or mute state:
-  expand to 276 × 36 DIPs (+50% width and height), keeping the same screen
-  centre and exact same top margin. The volume progress bar is confined to
-  the additional lower strip; the original top zone remains entirely black.
-- The current level is represented by a light fill against a dark gray rounded
-  track. Muting displays an empty track. After 1.8 seconds without another
-  level/mute change, return to the original black pill. No text or icons.
-- Click-through, non-activating, no taskbar button, Alt+Tab entry, tray icon,
-  console, title bar, menu, global hooks, network access or automatic startup.
-- One instance per Windows session. DPI and display changes recalculate all
-  coordinates; other windows cannot move the pill.
-- Core Audio callback subscription: read-only system volume, no interception of
-  keyboard shortcuts, no audio capture, no changes to the user's volume. Default
-  playback output changes cause the monitor to rebind without showing a stale
-  level. If audio is unavailable, remain black. If COM initialization itself
-  fails, restarting Pulse is necessary to retry audio initialization.
-- Event-driven GUI thread and a single inactivity deadline; no periodic polling
-  or idle repaint loop. No third-party Rust dependencies.
+| Activity | Visual behaviour |
+|---|---|
+| Idle | 184 × 24 DIPs, inside the 32-DIP title-bar reference |
+| Volume / mute | 276 × 36 DIPs; lower progress track; mute = empty |
+| Brightness | Identical temporary lower progress graphic |
+| Caps / Num / Scroll Lock | 276 × 44 DIPs; exact on/off message in the lower strip |
+| Music | 276 × 24 DIPs; supplied album thumbnail left; decorative animated bars right |
+| Camera / microphone | 240 × 24 DIPs; green / orange dots on the right |
+| Music and privacy together | 332 × 24 DIPs; both groups visible without overlap |
 
-Pulse uses the common 32-DIP title-bar reference, not individual applications'
-variable caption heights. Other topmost windows, exclusive fullscreen apps and
-secure desktops may cover it. Pulse does not suppress Windows' own volume flyout,
-and does not reserve work area or modify window chrome. One overlay on the
-primary monitor is intentional. At fractional DPI, rounding may differ by one
-physical pixel. This preview switches between sizes immediately (no tweening).
+The latest transient notification replaces the previous one and closes after
+1.8 seconds without a change. Persistent activities remain until their event
+source signals that they have ended. The persistent width and transient height
+can combine; the original upper central area is always black. Width-only
+activity does not affect the top margin or resting height. Sizes are in logical
+pixels and rounded to physical pixels for DPI.
 
-## Build and run
+## Passive design
 
-Use Windows 11 or Windows 10 version 1703 or later, Rust stable (1.85+), and
-the Visual Studio C++ build tools / Windows SDK. Windows 11 x64 is the first
-intended validation platform; runtime compatibility is not yet verified.
+- Core Audio endpoint volume callbacks; no audio capture or volume changes.
+- Power setting brightness notifications; initial notification is a silent
+  baseline. Windows-reported automatic changes may also trigger the bar;
+  the notification does not identify the origin of a change. External monitors
+  that do not publish this event (e.g. DDC/CI) are not covered.
+- Raw Input keyboard notifications with INPUTSINK, never NOLEGACY or a global
+  hook. Only Caps/Num/Scroll transitions are processed; all other keys are
+  discarded immediately without translation or storage. The background key
+  state is a best-effort baseline; synthetic/remapped events may desynchronise.
+- Global System Media Transport Controls (GSMTC) callbacks for session,
+  playback and media-property changes. Art is decoded on a sleeping,
+  event-driven worker only from the current selected media session, bounded
+  to 8 MiB compressed input, 4096 source pixels per dimension and 32×32 output.
+  Explicit video/image playback is excluded; players not reporting a media type
+  are treated as music. Missing artwork uses a neutral icon. Apps not exposing
+  GSMTC cannot be detected by Pulse. The animation is a decorative 8-fps
+  sequence, not a recording or analysis of audio.
+- Camera and microphone usage: current-user CapabilityAccessManager
+  ConsentStore registry notifications, read-only. Registry change wakes the
+  program; no polling, no opening/recording camera or microphone. This is
+  a best-effort Windows implementation detail, not a guaranteed security
+  indicator; Windows' own indicators remain authoritative.
+- Idle waits indefinitely for messages or registry notifications. The only
+  scheduled work is an inactivity timeout and the 8-fps media animation while
+  music is active. No system status is periodically queried by that animation.
+
+## Build
+
+Windows 11, Rust stable (1.85+) and Visual Studio C++ build tools / Windows SDK:
 
 ```powershell
 cargo build --release --locked
 .\target\release\pulse.exe
 ```
 
-Change the master volume using Windows Settings, Quick Settings or hardware
-volume keys. Pulse is deliberately noninteractive. To stop it, end **pulse.exe**
-in Task Manager or run:
+The official Microsoft Windows Rust projection is pinned to 0.101.0 (matching
+Winova Calculator). No UI framework, network client, audio device capture, or
+image decoder dependency beyond the Windows-provided APIs. The application does
+not suppress native Windows volume/brightness or privacy displays.
 
-```powershell
-Stop-Process -Name pulse
-```
+Stop Pulse using Task Manager (pulse.exe) or `Stop-Process -Name pulse`.
+Nothing is installed or persisted.
 
-No system changes are made or persisted. After stopping Pulse, delete the
-executable to remove it; no restart or elevation is needed.
-
-## Development
+## Verification
 
 ```powershell
 cargo fmt --check
@@ -68,16 +79,6 @@ cargo build --release --locked
 powershell -NoProfile -File tests/windows-smoke.ps1
 ```
 
-For an optional hands-on volume geometry check in an interactive Windows session:
-
-```powershell
-powershell -NoProfile -File tests/windows-smoke.ps1 -VolumeInteractive
-```
-
-The test does not change the system volume itself. It asks the tester to change
-it, checks expansion and collapse bounds, and leaves the tester's selected
-volume unchanged.
-
-See [scope and verification](docs/VERIFICATION.md) for outstanding Windows
-checks and security considerations. [Project guidelines](PROJECT_GUIDELINES.md)
-apply. Do not merge or publish as verified until the applicable gates pass.
+Run the geometry/interaction checks on an ordinary Windows desktop (with no
+music or sensor use for the original idle smoke test). See
+[verification](docs/VERIFICATION.md) and [project guidelines](PROJECT_GUIDELINES.md).
