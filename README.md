@@ -1,21 +1,41 @@
 # Winova Pulse
 
-A passive native Rust overlay for Windows 11 (development preview v0.4.0).
-The empty central capsule is always black, centred on the primary screen with
-a fixed 4-DIP top gap. No taskbar entry, tray icon, focus, interaction, console,
-installation or automatic startup.
+A lightweight native Rust overlay for Windows 11 (development preview v0.4.0).
+The empty central capsule is always black and centred on the primary screen.
+No taskbar entry, tray icon, focus theft, console, installation or automatic
+startup. The capsule accepts pointer input for its own controls but never
+activates or takes keyboard focus.
+
+## Presentation modes
+
+The presentation is selected by a read-only registry DWORD:
+
+`HKCU\Software\Winova\Pulse` → `Mode` (`0` = island, `1` = notch; missing or
+invalid values default to `0`). Pulse never writes registry values.
+
+- **Island (`Mode = 0`, default):** the original floating rounded capsule with
+  a fixed 4-DIP top gap.
+- **Notch (`Mode = 1`):** the same dimensions, black body, content and controls,
+  snapped flush to the top of the primary screen (`0` gap), with squared-off
+  top corners and concave quarter-circle fillets flaring outward at the bottom.
+  Elastic drags still follow horizontally and grow, but never detach the notch
+  from the top edge.
+
+Changes to `Mode` are observed live via a read-only registry notification; no
+restart is needed. If the Winova key does not exist when Pulse starts, create
+it (or set `Mode`) and restart Pulse to pick it up.
 
 ## Activity states
 
 | Activity | Visual behaviour |
 |---|---|
 | Idle | 184 × 24 DIPs, inside the 32-DIP title-bar reference |
-| Volume / mute | 276 × 36 DIPs; lower progress track; mute = empty |
-| Brightness | Identical temporary lower progress graphic |
-| Caps / Num / Scroll Lock | 276 × 44 DIPs; exact on/off message in the lower strip |
-| Music | 276 × 24 DIPs; supplied album thumbnail left; decorative animated bars right |
-| Camera / microphone | 240 × 24 DIPs; green / orange dots on the right |
-| Music and privacy together | 332 × 24 DIPs; both groups visible without overlap |
+| Volume / mute | 240 × 36 DIPs; lower rounded progress track with speaker/mute icon; click or drag the track to set volume, click the icon to mute |
+| Brightness | 240 × 36 DIPs; rounded sun/brightness progress track; click or drag to set brightness via WMI, with Display settings fallback |
+| Caps / Num / Scroll Lock | 240 × 44 DIPs; exact on/off message in the lower strip |
+| Music | 240 × 24 DIPs; rounded supplied album thumbnail left; decorative animated bars right; hover reveals small rounded previous / play-pause / next controls; click elsewhere launches the music app |
+| Camera / microphone | 232 × 24 DIPs; rounded green / orange dots on the right; click opens Windows privacy settings |
+| Music and privacy together | 240 × 24 DIPs; both groups visible without overlap |
 
 Every activity resize uses a time-based, lightly elastic spring (up to 320 ms),
 with a 16 ms frame deadline only while transitioning. Width and height move
@@ -30,11 +50,40 @@ can combine; the original upper central area is always black. Width-only
 activity does not affect the top margin or resting height. Sizes are in logical
 pixels and rounded to physical pixels for DPI.
 
+## Interaction
+
+- No `WS_EX_TRANSPARENT` and no `HTTRANSPARENT`: the whole layered window
+  hit-tests as client, so no part of the capsule is click-through. The visible
+  silhouette stays rounded through per-pixel alpha. `WM_SETCURSOR` and the
+  class cursor show the standard arrow (never the system wait/busy cursor).
+  `WS_EX_NOACTIVATE` and `WM_MOUSEACTIVATE => MA_NOACTIVATE` keep focus with
+  the previously active application.
+- Tapping or dragging the bar shows a volume or brightness slider with a
+  speaker/mute or sun icon indicating which value the progress bar displays.
+  Slider clicks/drags call documented Core Audio (`SetMasterVolumeLevelScalar`,
+  `SetMute`) and WMI (`WmiMonitorBrightnessMethods::WmiSetBrightness`) APIs,
+  with a `ms-settings:display` fallback when brightness control is unsupported.
+- While music is playing, hovering over the bar reveals three small rounded
+  previous / play-pause / next buttons with standardised icons and padded
+  corners; clicking the rest of the bar launches the music app. Transport
+  controls use GSMTC `TryTogglePlayPauseAsync`, `TrySkipPreviousAsync` and
+  `TrySkipNextAsync` on the selected session. Launching uses a strictly
+  validated packaged AUMID or absolute `.exe` path (with directory and
+  reparse-point checks before `ShellExecuteW` on a background thread).
+- Clicking or dragging in any of eight directions gives subtle elastic
+  feedback: the capsule grows slightly, follows the pointer, and springs back
+  on release (in notch mode, vertical follow is clamped so the top stays
+  snapped). Dragging from an edge toward the centre hides displayed content
+  (while keeping idle bounds); dragging outward from a forgiving central zone
+  restores it when available.
+
 ## Passive design
 
-- Core Audio endpoint volume callbacks; no audio capture or volume changes.
+- Core Audio endpoint volume callbacks; no audio capture. Volume and mute change
+  only when the user clicks or drags the volume bar or speaker icon.
 - Power setting brightness notifications; initial notification is a silent
-  baseline. Windows-reported automatic changes may also trigger the bar;
+  baseline. Brightness changes only when the user clicks or drags the brightness
+  bar. Windows-reported automatic changes may also trigger the bar;
   the notification does not identify the origin of a change. External monitors
   that do not publish this event (e.g. DDC/CI) are not covered.
 - Raw Input keyboard notifications with INPUTSINK, never NOLEGACY or a global
@@ -49,6 +98,8 @@ pixels and rounded to physical pixels for DPI.
   are treated as music. Missing artwork uses a neutral icon. Apps not exposing
   GSMTC cannot be detected by Pulse. The animation is a decorative 8-fps
   sequence, not a recording or analysis of audio.
+- Presentation mode: current-user `HKCU\Software\Winova\Pulse\Mode` DWORD,
+  read-only registry notification; no writes.
 - Camera and microphone usage: current-user CapabilityAccessManager
   ConsentStore registry notifications, read-only. Registry change wakes the
   program; no polling, no opening/recording camera or microphone. This is

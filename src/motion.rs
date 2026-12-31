@@ -338,7 +338,16 @@ mod tests {
                     motion.retarget(to.dimensions(), start);
                     for ms in (0..=320).step_by(16) {
                         let size = motion.dimensions(at(start, ms));
-                        let layout = Layout::for_motion(-1920, -100, 0, 980, dpi, size).unwrap();
+                        let layout = Layout::for_motion(
+                            -1920,
+                            -100,
+                            0,
+                            980,
+                            dpi,
+                            size,
+                            crate::Shape::Island,
+                        )
+                        .unwrap();
                         assert_eq!(layout.y, idle.y);
                         assert!((2 * layout.x + layout.width as i32 + 1920).abs() <= 1);
                         assert!(layout.width >= idle.width && layout.height >= idle.height);

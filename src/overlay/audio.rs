@@ -93,8 +93,8 @@ struct DeviceVtable {
     activate: unsafe extern "system" fn(Raw, *const Guid, u32, Raw, *mut Raw) -> Hr,
 }
 
-// ABI order matches endpointvolume.h. Setter slots exist only for layout;
-// Pulse never invokes them and does not modify audio settings.
+// ABI order matches endpointvolume.h. Setter slots are only used for explicit
+// user-initiated volume control from the overlay (no background changes).
 #[repr(C)]
 struct VolumeVtable {
     unknown: UnknownVtable,
@@ -102,14 +102,14 @@ struct VolumeVtable {
     unregister: unsafe extern "system" fn(Raw, Raw) -> Hr,
     _get_channel_count: unsafe extern "system" fn(Raw, *mut u32) -> Hr,
     _set_master_db: unsafe extern "system" fn(Raw, f32, *const Guid) -> Hr,
-    _set_master_scalar: unsafe extern "system" fn(Raw, f32, *const Guid) -> Hr,
+    set_master_scalar: unsafe extern "system" fn(Raw, f32, *const Guid) -> Hr,
     _get_master_db: unsafe extern "system" fn(Raw, *mut f32) -> Hr,
     get_master_scalar: unsafe extern "system" fn(Raw, *mut f32) -> Hr,
     _set_channel_db: unsafe extern "system" fn(Raw, u32, f32, *const Guid) -> Hr,
     _set_channel_scalar: unsafe extern "system" fn(Raw, u32, f32, *const Guid) -> Hr,
     _get_channel_db: unsafe extern "system" fn(Raw, u32, *mut f32) -> Hr,
     _get_channel_scalar: unsafe extern "system" fn(Raw, u32, *mut f32) -> Hr,
-    _set_mute: unsafe extern "system" fn(Raw, i32, *const Guid) -> Hr,
+    set_mute: unsafe extern "system" fn(Raw, i32, *const Guid) -> Hr,
     get_mute: unsafe extern "system" fn(Raw, *mut i32) -> Hr,
 }
 
@@ -352,6 +352,38 @@ impl Endpoint {
         }
         VolumeLevel::from_scalar(scalar, muted != 0)
     }
+
+    fn set_scalar(&self, percent: u8) -> Option<VolumeLevel> {
+        let scalar = f32::from(percent.min(100)) / 100.0;
+        // SAFETY: endpoint volume is a live GUI-thread COM interface; null context means no event context.
+        unsafe {
+            let vtable = self.volume.table::<VolumeVtable>();
+            check((vtable.set_master_scalar)(
+                self.volume.0,
+                scalar,
+                ptr::null(),
+            ))
+            .ok()?;
+            let mut muted = 0;
+            check((vtable.get_mute)(self.volume.0, &mut muted)).ok()?;
+            if muted != 0 {
+                let _ = check((vtable.set_mute)(self.volume.0, 0, ptr::null()));
+            }
+        }
+        self.sample()
+    }
+
+    fn toggle_mute(&self) -> Option<VolumeLevel> {
+        // SAFETY: endpoint volume is a live GUI-thread COM interface.
+        unsafe {
+            let vtable = self.volume.table::<VolumeVtable>();
+            let mut muted = 0;
+            check((vtable.get_mute)(self.volume.0, &mut muted)).ok()?;
+            let next = if muted == 0 { 1 } else { 0 };
+            check((vtable.set_mute)(self.volume.0, next, ptr::null())).ok()?;
+        }
+        self.sample()
+    }
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
@@ -477,6 +509,20 @@ impl AudioMonitor {
         }
         endpoint.last = Some(current);
         Some(current)
+    }
+
+    pub(super) fn set_volume_percent(&mut self, percent: u8) -> Option<VolumeLevel> {
+        let endpoint = self.endpoint.as_mut()?;
+        let level = endpoint.set_scalar(percent)?;
+        endpoint.last = Some(level);
+        Some(level)
+    }
+
+    pub(super) fn toggle_mute(&mut self) -> Option<VolumeLevel> {
+        let endpoint = self.endpoint.as_mut()?;
+        let level = endpoint.toggle_mute()?;
+        endpoint.last = Some(level);
+        Some(level)
     }
 }
 

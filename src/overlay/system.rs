@@ -1,6 +1,7 @@
-//! Passive Windows notifications for display brightness, three lock keys and
-//! current-user privacy usage markers. No global hooks or device activation.
-use pulse::{LockKey, Privacy};
+//! Windows brightness notifications and explicit brightness adjustment, three
+//! lock keys, current-user privacy usage markers, and the read-only presentation
+//! mode registry. No global hooks.
+use pulse::{LockKey, Privacy, Shape};
 use std::{ffi::c_void, mem::size_of, ptr};
 type Raw = *mut c_void;
 pub(super) const WM_BRIGHTNESS: u32 = 0x8000 + 4;
@@ -53,6 +54,464 @@ struct KeyboardInput {
     key: RawKeyboard,
 }
 
+// Minimal WMI COM surface for WmiMonitorBrightnessMethods::WmiSetBrightness.
+// All calls are synchronous on the GUI thread and use fixed class/method names.
+#[repr(C)]
+struct UnknownVtable {
+    query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32,
+    add_ref: unsafe extern "system" fn(Raw) -> u32,
+    release: unsafe extern "system" fn(Raw) -> u32,
+}
+#[repr(C)]
+struct LocatorVtable {
+    unknown: UnknownVtable,
+    connect_server: unsafe extern "system" fn(
+        Raw,
+        *const u16,
+        *const u16,
+        *const u16,
+        *const u16,
+        i32,
+        *const u16,
+        Raw,
+        *mut Raw,
+    ) -> i32,
+}
+#[repr(C)]
+struct ServicesVtable {
+    unknown: UnknownVtable,
+    _open_namespace: unsafe extern "system" fn() -> i32,
+    _cancel_async_call: unsafe extern "system" fn() -> i32,
+    _query_object_sink: unsafe extern "system" fn() -> i32,
+    get_object: unsafe extern "system" fn(Raw, *const u16, i32, Raw, *mut Raw, *mut Raw) -> i32,
+    _get_object_async: unsafe extern "system" fn() -> i32,
+    _put_class: unsafe extern "system" fn() -> i32,
+    _put_class_async: unsafe extern "system" fn() -> i32,
+    _delete_class: unsafe extern "system" fn() -> i32,
+    _delete_class_async: unsafe extern "system" fn() -> i32,
+    _create_class_enum: unsafe extern "system" fn() -> i32,
+    _create_class_enum_async: unsafe extern "system" fn() -> i32,
+    _put_instance: unsafe extern "system" fn() -> i32,
+    _put_instance_async: unsafe extern "system" fn() -> i32,
+    _delete_instance: unsafe extern "system" fn() -> i32,
+    _delete_instance_async: unsafe extern "system" fn() -> i32,
+    _create_instance_enum: unsafe extern "system" fn() -> i32,
+    _create_instance_enum_async: unsafe extern "system" fn() -> i32,
+    exec_query: unsafe extern "system" fn(Raw, *const u16, *const u16, i32, Raw, *mut Raw) -> i32,
+    _exec_query_async: unsafe extern "system" fn() -> i32,
+    _exec_notification_query: unsafe extern "system" fn() -> i32,
+    _exec_notification_query_async: unsafe extern "system" fn() -> i32,
+    exec_method: unsafe extern "system" fn(
+        Raw,
+        *const u16,
+        *const u16,
+        i32,
+        Raw,
+        Raw,
+        *mut Raw,
+        *mut Raw,
+    ) -> i32,
+    _exec_method_async: unsafe extern "system" fn() -> i32,
+}
+#[repr(C)]
+struct EnumVtable {
+    unknown: UnknownVtable,
+    _reset: unsafe extern "system" fn() -> i32,
+    next: unsafe extern "system" fn(Raw, i32, u32, *mut Raw, *mut u32) -> i32,
+}
+// ABI order matches wbemcli.h IWbemClassObjectVtbl (indices 3..=19 used).
+#[repr(C)]
+struct ClassObjectVtable {
+    unknown: UnknownVtable,
+    _get_qualifier_set: unsafe extern "system" fn() -> i32,
+    get: unsafe extern "system" fn(Raw, *const u16, i32, *mut Variant, *mut u32, *mut i32) -> i32,
+    put: unsafe extern "system" fn(Raw, *const u16, i32, *mut Variant, u32) -> i32,
+    _delete: unsafe extern "system" fn() -> i32,
+    _get_names: unsafe extern "system" fn() -> i32,
+    _begin_enumeration: unsafe extern "system" fn() -> i32,
+    _next: unsafe extern "system" fn() -> i32,
+    _end_enumeration: unsafe extern "system" fn() -> i32,
+    _get_property_qualifier_set: unsafe extern "system" fn() -> i32,
+    _clone: unsafe extern "system" fn() -> i32,
+    _get_object_text: unsafe extern "system" fn() -> i32,
+    _spawn_derived_class: unsafe extern "system" fn() -> i32,
+    spawn_instance: unsafe extern "system" fn(Raw, i32, *mut Raw) -> i32,
+    _compare_to: unsafe extern "system" fn() -> i32,
+    _get_property_origin: unsafe extern "system" fn() -> i32,
+    _inherits_from: unsafe extern "system" fn() -> i32,
+    get_method: unsafe extern "system" fn(Raw, *const u16, i32, *mut Raw, *mut Raw) -> i32,
+}
+// Win64 VARIANT is 24 bytes: 8-byte header plus 16-byte union (DECIMAL).
+#[repr(C)]
+struct Variant {
+    vt: u16,
+    reserved: [u16; 3],
+    value: [u8; 16],
+}
+impl Variant {
+    const EMPTY: Self = Self {
+        vt: 0,
+        reserved: [0; 3],
+        value: [0; 16],
+    };
+    fn i4(value: i32) -> Self {
+        let mut v = Self::EMPTY;
+        v.vt = 3; // VT_I4
+        v.value[..4].copy_from_slice(&value.to_ne_bytes());
+        v
+    }
+    fn ui1(value: u8) -> Self {
+        let mut v = Self::EMPTY;
+        v.vt = 17; // VT_UI1
+        v.value[0] = value;
+        v
+    }
+    fn as_bstr(&self) -> Option<String> {
+        if self.vt != 8 {
+            return None;
+        }
+        let ptr =
+            usize::from_ne_bytes(self.value[..size_of::<usize>()].try_into().ok()?) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: VT_BSTR points to a valid, NUL-terminated BSTR owned by this variant.
+        unsafe {
+            let mut len = 0;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                ptr, len,
+            )))
+        }
+    }
+    fn as_u32(&self) -> Option<u32> {
+        match self.vt {
+            3 | 22 => Some(i32::from_ne_bytes(self.value[..4].try_into().ok()?) as u32),
+            19 | 23 => Some(u32::from_ne_bytes(self.value[..4].try_into().ok()?)),
+            18 => Some(u16::from_ne_bytes(self.value[..2].try_into().ok()?) as u32),
+            _ => None,
+        }
+    }
+}
+impl Drop for Variant {
+    fn drop(&mut self) {
+        // SAFETY: VariantClear is a no-op for empty/integer variants and frees BSTRs.
+        unsafe { VariantClear(self) };
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WmiGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+impl WmiGuid {
+    const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        Self {
+            data1,
+            data2,
+            data3,
+            data4,
+        }
+    }
+}
+const CLSID_WBEM_LOCATOR: WmiGuid = WmiGuid::new(
+    0x4590_f811,
+    0x1d3a,
+    0x11d0,
+    [0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
+);
+const IID_IWBEM_LOCATOR: WmiGuid = WmiGuid::new(
+    0xdc12_a687,
+    0x737f,
+    0x11cf,
+    [0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
+);
+const WBEM_FLAG_RETURN_IMMEDIATELY: i32 = 0x10;
+const WBEM_FLAG_FORWARD_ONLY: i32 = 0x20;
+const WBEM_INFINITE: i32 = -1;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: Raw, concurrency: u32) -> i32;
+    fn CoSetProxyBlanket(
+        proxy: Raw,
+        authn_service: u32,
+        authz_service: u32,
+        server_principal_name: *const u16,
+        authn_level: u32,
+        impersonation_level: u32,
+        auth_info: Raw,
+        capabilities: u32,
+    ) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        class: *const WmiGuid,
+        outer: Raw,
+        context: u32,
+        iid: *const WmiGuid,
+        result: *mut Raw,
+    ) -> i32;
+}
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocString(value: *const u16) -> *mut u16;
+    fn SysFreeString(bstr: *mut u16);
+    fn VariantClear(variant: *mut Variant) -> i32;
+}
+
+struct Com(Raw);
+impl Com {
+    fn from_result(hr: i32, raw: Raw) -> Option<Self> {
+        (hr >= 0 && !raw.is_null()).then_some(Self(raw))
+    }
+    // SAFETY: caller must pass the vtable matching the interface IID.
+    unsafe fn table<T>(&self) -> &T {
+        unsafe { &**self.0.cast::<*const T>() }
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: every WMI interface begins with IUnknown and owns one reference.
+        unsafe { (self.table::<UnknownVtable>().release)(self.0) };
+    }
+}
+
+struct Bstr(*mut u16);
+fn bstr(text: &[u16]) -> *mut u16 {
+    // SAFETY: text is NUL-terminated; SysAllocString copies it.
+    unsafe { SysAllocString(text.as_ptr()) }
+}
+impl Drop for Bstr {
+    fn drop(&mut self) {
+        // SAFETY: BSTR was allocated by SysAllocString and uniquely owned.
+        unsafe { SysFreeString(self.0) };
+    }
+}
+
+struct Apartment {
+    owned: bool,
+}
+impl Apartment {
+    fn new() -> Option<Self> {
+        // COINIT_MULTITHREADED (0), matching the Core Audio GUI-thread apartment.
+        let hr = unsafe { CoInitializeEx(NULL, 0) };
+        if hr == 0 {
+            Some(Self { owned: true })
+        } else if hr == 1 {
+            Some(Self { owned: false }) // S_FALSE: already initialized compatibly
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Explicit, user-initiated internal-panel brightness change via documented
+/// WMI method. Returns the applied percentage, or None if unsupported/failed.
+pub(super) fn set_brightness(percent: u8) -> Option<u8> {
+    let percent = percent.min(100);
+    let _apartment = Apartment::new()?;
+    let mut raw = NULL;
+    let locator = Com::from_result(
+        unsafe { CoCreateInstance(&CLSID_WBEM_LOCATOR, NULL, 23, &IID_IWBEM_LOCATOR, &mut raw) },
+        raw,
+    )?;
+    let root = wide("root\\WMI");
+    let mut services_raw = NULL;
+    let services = Com::from_result(
+        unsafe {
+            (locator.table::<LocatorVtable>().connect_server)(
+                locator.0,
+                root.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                NULL,
+                &mut services_raw,
+            )
+        },
+        services_raw,
+    )?;
+    // WMI requires impersonation and encryption on the proxy; process-level COM
+    // security may already be owned by another in-process client (RPC_E_TOO_LATE).
+    let blanket = unsafe { CoSetProxyBlanket(services.0, 10, 0, ptr::null(), 6, 3, NULL, 0) };
+    if blanket < 0 {
+        return None;
+    }
+    let wql = wide("WQL");
+    let query = wide("SELECT __RELPATH FROM WmiMonitorBrightnessMethods WHERE Active=TRUE");
+    let mut enum_raw = NULL;
+    let enumerator = Com::from_result(
+        unsafe {
+            (services.table::<ServicesVtable>().exec_query)(
+                services.0,
+                wql.as_ptr(),
+                query.as_ptr(),
+                WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY,
+                NULL,
+                &mut enum_raw,
+            )
+        },
+        enum_raw,
+    )?;
+    let mut instance_raw = NULL;
+    let mut returned = 0u32;
+    let ok = unsafe {
+        (enumerator.table::<EnumVtable>().next)(
+            enumerator.0,
+            WBEM_INFINITE,
+            1,
+            &mut instance_raw,
+            &mut returned,
+        )
+    };
+    if ok < 0 || returned != 1 {
+        return None;
+    }
+    let instance = Com(instance_raw);
+    let rel_path = wide("__RELPATH");
+    let mut path_variant = Variant::EMPTY;
+    let ok = unsafe {
+        (instance.table::<ClassObjectVtable>().get)(
+            instance.0,
+            rel_path.as_ptr(),
+            0,
+            &mut path_variant,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if ok < 0 {
+        return None;
+    }
+    let path = path_variant.as_bstr()?;
+    drop(path_variant);
+    if !path.starts_with("WmiMonitorBrightnessMethods.") {
+        return None;
+    }
+
+    let class_name = wide("WmiMonitorBrightnessMethods");
+    let mut class_raw = NULL;
+    let class_obj = Com::from_result(
+        unsafe {
+            (services.table::<ServicesVtable>().get_object)(
+                services.0,
+                class_name.as_ptr(),
+                0,
+                NULL,
+                &mut class_raw,
+                ptr::null_mut(),
+            )
+        },
+        class_raw,
+    )?;
+    let method_name = wide("WmiSetBrightness");
+    let mut def_raw = NULL;
+    let in_def = Com::from_result(
+        unsafe {
+            (class_obj.table::<ClassObjectVtable>().get_method)(
+                class_obj.0,
+                method_name.as_ptr(),
+                0,
+                &mut def_raw,
+                ptr::null_mut(),
+            )
+        },
+        def_raw,
+    )?;
+    let mut params_raw = NULL;
+    let in_params = Com::from_result(
+        unsafe {
+            (in_def.table::<ClassObjectVtable>().spawn_instance)(in_def.0, 0, &mut params_raw)
+        },
+        params_raw,
+    )?;
+    let mut timeout = Variant::i4(0);
+    let mut brightness = Variant::ui1(percent);
+    let timeout_name = wide("Timeout");
+    let brightness_name = wide("Brightness");
+    let timeout_hr = unsafe {
+        (in_params.table::<ClassObjectVtable>().put)(
+            in_params.0,
+            timeout_name.as_ptr(),
+            0,
+            &mut timeout,
+            0,
+        )
+    };
+    let brightness_hr = unsafe {
+        (in_params.table::<ClassObjectVtable>().put)(
+            in_params.0,
+            brightness_name.as_ptr(),
+            0,
+            &mut brightness,
+            0,
+        )
+    };
+    let ok = timeout_hr >= 0 && brightness_hr >= 0;
+    drop(timeout);
+    drop(brightness);
+    if !ok {
+        return None;
+    }
+    let path = Bstr(bstr(&wide(&path)));
+    if path.0.is_null() {
+        return None;
+    }
+    let method = Bstr(bstr(&method_name));
+    if method.0.is_null() {
+        return None;
+    }
+    let mut out_raw = NULL;
+    let ok = unsafe {
+        (services.table::<ServicesVtable>().exec_method)(
+            services.0,
+            path.0,
+            method.0,
+            0,
+            NULL,
+            in_params.0,
+            &mut out_raw,
+            ptr::null_mut(),
+        )
+    };
+    if ok < 0 {
+        return None;
+    }
+    if let Some(out) = Com::from_result(0, out_raw) {
+        let return_value = wide("ReturnValue");
+        let mut result = Variant::EMPTY;
+        let status = unsafe {
+            (out.table::<ClassObjectVtable>().get)(
+                out.0,
+                return_value.as_ptr(),
+                0,
+                &mut result,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if status < 0 || result.as_u32() != Some(0) {
+            return None;
+        }
+    }
+    Some(percent)
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterPowerSettingNotification(recipient: Raw, setting: *const Guid, flags: u32) -> Raw;
@@ -99,6 +558,14 @@ extern "system" {
         class: Raw,
         class_len: Raw,
         last_write: Raw,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: Raw,
+        name: *const u16,
+        reserved: Raw,
+        kind: *mut u32,
+        data: Raw,
+        length: *mut u32,
     ) -> i32;
     fn RegGetValueW(
         key: Raw,
@@ -225,6 +692,24 @@ impl Key {
         let result = unsafe { RegOpenKeyExW(parent, path.as_ptr(), 0, 0x20019, &mut out) };
         (result == 0 && !out.is_null()).then_some(Self(out))
     }
+    fn dword(&self, name: &str) -> Option<u32> {
+        let name = wide(name);
+        let mut value = 0u32;
+        let mut len = 4u32;
+        let mut kind = 0u32;
+        // SAFETY: NUL-terminated name and 4-byte DWORD buffer live through the call.
+        let status = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                NULL,
+                &mut kind,
+                (&mut value as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        (status == 0 && kind == 4 && len == 4).then_some(value)
+    }
     fn value(&self, name: &str) -> Option<u64> {
         let name = wide(name);
         let mut value = 0u64;
@@ -343,6 +828,49 @@ impl PrivacyWatch {
 impl Drop for PrivacyWatch {
     fn drop(&mut self) {
         // Closing the registry key cancels pending notifications before event close.
+        let handle = std::mem::replace(&mut self.root.0, NULL);
+        unsafe {
+            RegCloseKey(handle);
+            CloseHandle(self.event);
+        }
+    }
+}
+
+/// Read-only watcher for `HKCU\Software\Winova\Pulse\Mode` (DWORD 0 = island,
+/// 1 = notch; missing or invalid values default to island). Watching the Winova
+/// parent subkeys also picks up creation/removal of the Pulse key.
+pub(super) struct ModeWatch {
+    root: Key,
+    event: Raw,
+}
+impl ModeWatch {
+    pub(super) fn new() -> Option<Self> {
+        let hkcu = 0x80000001u32 as i32 as isize as Raw;
+        let root = Key::open(hkcu, &wide("Software\\Winova"))?;
+        let event = unsafe { CreateEventW(NULL, 0, 0, ptr::null()) };
+        if event.is_null() {
+            return None;
+        }
+        let watch = Self { root, event };
+        watch.arm().then_some(watch)
+    }
+    pub(super) fn handle(&self) -> Raw {
+        self.event
+    }
+    pub(super) fn arm(&self) -> bool {
+        // Call once at startup and once after each completed wait only.
+        unsafe { RegNotifyChangeKeyValue(self.root.0, 1, 1 | 4, self.event, 1) == 0 }
+    }
+    pub(super) fn snapshot(&self) -> Shape {
+        let mode = Key::open(self.root.0, &wide("Pulse")).and_then(|key| key.dword("Mode"));
+        match mode {
+            Some(1) => Shape::Notch,
+            _ => Shape::Island,
+        }
+    }
+}
+impl Drop for ModeWatch {
+    fn drop(&mut self) {
         let handle = std::mem::replace(&mut self.root.0, NULL);
         unsafe {
             RegCloseKey(handle);

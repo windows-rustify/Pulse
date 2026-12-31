@@ -53,8 +53,15 @@ extern "system" {
 pub(super) struct Snapshot {
     pub playing: bool,
     pub artwork: Option<Artwork>,
+    pub source: Option<String>,
 }
 type Shared = Arc<Mutex<Option<Snapshot>>>;
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MediaCommand {
+    Toggle,
+    Next,
+    Previous,
+}
 #[derive(Clone)]
 struct Wake {
     pending: Arc<AtomicU8>,
@@ -70,10 +77,12 @@ impl Wake {
 pub(super) struct MediaWatch {
     wake: Wake,
     latest: Shared,
+    commands: mpsc::Sender<MediaCommand>,
 }
 impl MediaWatch {
     pub(super) fn start(hwnd: Raw) -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel(1);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let wake = Wake {
             pending: Arc::new(AtomicU8::new(SESSIONS)),
             signal: tx,
@@ -85,13 +94,21 @@ impl MediaWatch {
         thread::Builder::new()
             .name("pulse-media".into())
             .spawn(move || {
-                observe(window, worker_latest, worker_wake, rx);
+                observe(window, worker_latest, worker_wake, rx, cmd_rx);
             })
             .ok()?;
-        Some(Self { wake, latest })
+        Some(Self {
+            wake,
+            latest,
+            commands: cmd_tx,
+        })
     }
     pub(super) fn take(&self) -> Option<Snapshot> {
         self.latest.lock().ok()?.take()
+    }
+    pub(super) fn command(&self, command: MediaCommand) {
+        let _ = self.commands.send(command);
+        self.wake.set(SESSIONS | PLAYBACK);
     }
 }
 impl Drop for MediaWatch {
@@ -260,7 +277,54 @@ fn artwork(session: &Session) -> Option<Artwork> {
     Artwork::from_bgra(&data)
 }
 
-fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
+fn source_id(session: &Session) -> Option<String> {
+    session
+        .SourceAppUserModelId()
+        .ok()
+        .map(|s| s.to_string_lossy())
+        .filter(|s| !s.is_empty())
+}
+
+/// Converts a GSMTC source AUMID/exe path into a narrowly validated launch
+/// target. Rejects URLs, scripts, arguments, relative paths and traversal.
+pub(super) fn activation_target(source: &str) -> Option<String> {
+    if source.is_empty() || source.len() > 1024 || source.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if let Some((package, app)) = source.split_once('!') {
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        };
+        if valid(package) && valid(app) {
+            return Some(format!("shell:AppsFolder\\{source}"));
+        }
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let absolute =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if !absolute || source.contains("..") || source.contains('/') {
+        return None;
+    }
+    let exe = source.rsplit('\\').next().unwrap_or("");
+    let lower = exe.to_ascii_lowercase();
+    if lower.ends_with(".exe") && exe.len() > 4 {
+        Some(source.to_owned())
+    } else {
+        None
+    }
+}
+
+fn observe(
+    hwnd: usize,
+    latest: Shared,
+    wake: Wake,
+    rx: mpsc::Receiver<()>,
+    cmd_rx: mpsc::Receiver<MediaCommand>,
+) {
     // Blocking async joins are isolated to this worker's MTA.
     if unsafe { RoInitialize(1) } < 0 {
         return;
@@ -276,7 +340,24 @@ fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
     let mut subscriptions = Vec::<SessionEvents>::new();
     let mut selected: Option<Session> = None;
     let mut cached_art: Option<Artwork> = None;
+    let mut cached_source: Option<String> = None;
     loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let Some(session) = selected.as_ref() else {
+                continue;
+            };
+            match cmd {
+                MediaCommand::Toggle => {
+                    let _ = session.TryTogglePlayPauseAsync().and_then(|op| op.join());
+                }
+                MediaCommand::Next => {
+                    let _ = session.TrySkipNextAsync().and_then(|op| op.join());
+                }
+                MediaCommand::Previous => {
+                    let _ = session.TrySkipPreviousAsync().and_then(|op| op.join());
+                }
+            }
+        }
         let flags = wake.pending.swap(0, Ordering::AcqRel);
         if flags & STOP != 0 {
             break;
@@ -301,6 +382,7 @@ fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
             selected = next;
             if let Some(session) = selected.as_ref() {
                 if changed || flags & PROPERTIES != 0 {
+                    cached_source = source_id(session);
                     // Make geometry visible immediately, then publish art if
                     // available. Never display the previous track's cover.
                     publish(
@@ -309,6 +391,7 @@ fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
                         Snapshot {
                             playing: true,
                             artwork: None,
+                            source: cached_source.clone(),
                         },
                     );
                     cached_art = artwork(session);
@@ -322,15 +405,46 @@ fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
                     Snapshot {
                         playing: true,
                         artwork: cached_art.clone(),
+                        source: cached_source.clone(),
                     },
                 );
             } else {
                 cached_art = None;
+                cached_source = None;
                 publish(hwnd, &latest, Snapshot::default());
             }
         }
         if rx.recv().is_err() {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_target_allows_only_packaged_aumids_and_absolute_exes() {
+        assert_eq!(
+            activation_target("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify").as_deref(),
+            Some("shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify")
+        );
+        assert_eq!(
+            activation_target("C:\\Program Files\\Player\\player.exe").as_deref(),
+            Some("C:\\Program Files\\Player\\player.exe")
+        );
+        for rejected in [
+            "",
+            "cmd.exe /c calc",
+            "https://example.com",
+            "C:\\Player\\..\\evil.exe",
+            "C:\\Player\\script.bat",
+            "player.exe",
+            "Pkg!App!Extra",
+            "Pkg!../App",
+        ] {
+            assert_eq!(activation_target(rejected), None, "accepted {rejected}");
         }
     }
 }

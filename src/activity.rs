@@ -1,7 +1,7 @@
 //! Pure activity composition. The resting rectangle never contains decoration.
 use crate::{
-    Layout, VolumeLevel, HEIGHT_DIP, LOCK_HEIGHT_DIP, MAX_WIDTH_DIP, VOLUME_HEIGHT_DIP,
-    VOLUME_WIDTH_DIP, WIDTH_DIP,
+    Bar, Layout, VolumeLevel, HEIGHT_DIP, LOCK_HEIGHT_DIP, VOLUME_HEIGHT_DIP, VOLUME_WIDTH_DIP,
+    WIDTH_DIP,
 };
 
 pub const ART_SIZE: usize = 32;
@@ -68,39 +68,51 @@ pub struct Activity {
     pub music: bool,
     pub artwork: Option<Artwork>,
     pub privacy: Privacy,
+    /// Show transport controls while hovered over a playing music pill.
+    pub controls: bool,
 }
 
 impl Activity {
     pub fn dimensions(&self) -> (u32, u32) {
         let persistent_width = match (self.music, self.privacy.active()) {
-            (true, true) => MAX_WIDTH_DIP,
-            (true, false) => VOLUME_WIDTH_DIP,
-            (false, true) => 240,
+            (true, true) => VOLUME_WIDTH_DIP, // music + privacy dots, minimal
+            (true, false) => 240,
+            (false, true) => 232,
             (false, false) => WIDTH_DIP,
         };
+        let controls = self.controls && self.music && self.popup.is_none();
         let (popup_width, height) = match self.popup {
             Some(Popup::Lock(..)) => (VOLUME_WIDTH_DIP, LOCK_HEIGHT_DIP),
-            Some(_) => (VOLUME_WIDTH_DIP, VOLUME_HEIGHT_DIP),
+            Some(_) => (240, VOLUME_HEIGHT_DIP),
+            None if controls => (240, LOCK_HEIGHT_DIP),
             None => (WIDTH_DIP, HEIGHT_DIP),
         };
         (persistent_width.max(popup_width), height)
     }
 
     pub fn render(&self, layout: Layout, frame: u8) -> Option<Vec<u32>> {
-        let volume = match self.popup {
-            Some(Popup::Volume(v)) => Some(v),
-            Some(Popup::Brightness(v)) => Some(VolumeLevel {
-                percent: v.min(100),
-                muted: false,
-            }),
+        let bar = match self.popup {
+            Some(Popup::Volume(v)) => Some(Bar::volume(v)),
+            Some(Popup::Brightness(v)) => Some(Bar::brightness(v)),
             _ => None,
         };
-        let mut pixels = layout.rasterize(volume)?;
+        let mut pixels = layout.rasterize(bar)?;
         let w = layout.width;
         let h = layout.idle_height;
         let side = (w - layout.idle_width) / 2;
         let right = w - side;
         let dot = (h / 4).max(1);
+        if self.controls && self.music && self.popup.is_none() {
+            if let Some(rects) = layout.media_control_rects() {
+                crate::draw_media_controls(
+                    &mut pixels,
+                    layout.width,
+                    layout.width,
+                    layout.height,
+                    rects,
+                );
+            }
+        }
         // Clip decoration to opaque capsule pixels, plus strict side/bottom zones.
         if self.music && side >= h / 2 && h >= 8 {
             let art = (h * 3 / 4).min(side.saturating_sub(4));
@@ -285,6 +297,7 @@ mod tests {
                         mic: true,
                     },
                     artwork: None,
+                    controls: false,
                 };
                 let l = Layout::for_activity(0, 0, 1920, 1080, dpi, &a).unwrap();
                 assert_eq!(l.y, idle.y);
@@ -304,6 +317,30 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn hover_controls_expand_minimally_and_preserve_black_center() {
+        let idle = Activity {
+            music: true,
+            ..Activity::default()
+        };
+        let hovered = Activity {
+            controls: true,
+            ..idle.clone()
+        };
+        assert_eq!(idle.dimensions(), (240, HEIGHT_DIP));
+        assert_eq!(hovered.dimensions(), (240, LOCK_HEIGHT_DIP));
+        for dpi in [96, 192] {
+            let l = Layout::for_activity(0, 0, 1920, 1080, dpi, &hovered).unwrap();
+            let p = hovered.render(l, 0).unwrap();
+            let left = (l.width - l.idle_width) / 2;
+            for y in 0..l.idle_height {
+                for x in left..left + l.idle_width {
+                    assert_eq!(p[(y * l.width + x) as usize] & 0x00ff_ffff, 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn lock_strings_and_artwork_validation() {
         assert_eq!(LockKey::Caps.label(true), "Caps Lock on");
