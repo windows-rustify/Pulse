@@ -303,7 +303,6 @@ fn observe(hwnd: usize, latest: Shared, wake: Wake, rx: mpsc::Receiver<()>) {
                 if changed || flags & PROPERTIES != 0 {
                     // Make geometry visible immediately, then publish art if
                     // available. Never display the previous track's cover.
-                    cached_art = None;
                     publish(
                         hwnd,
                         &latest,

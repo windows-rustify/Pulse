@@ -299,8 +299,8 @@ mod tests {
                         assert_eq!(p[(y * l.width + x) as usize] & 0x00ff_ffff, 0);
                     }
                 }
-                assert!(p.iter().any(|&v| v == 0xff43_e083));
-                assert!(p.iter().any(|&v| v == 0xffff_9c42));
+                assert!(p.contains(&0xff43_e083));
+                assert!(p.contains(&0xffff_9c42));
             }
         }
     }
