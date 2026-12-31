@@ -6,7 +6,9 @@ mod system;
 
 use audio::{AudioMonitor, WM_AUDIO_DEVICE, WM_AUDIO_VOLUME};
 use media::{MediaWatch, WM_MEDIA};
-use pulse::{Activity, ContentMotion, Layout, Popup, ResizeMotion, RESIZE_FRAME_MS, VOLUME_HOLD_MS};
+use pulse::{
+    Activity, ContentMotion, Layout, Popup, ResizeMotion, RESIZE_FRAME_MS, VOLUME_HOLD_MS,
+};
 use std::{
     ffi::c_void,
     io,
@@ -264,8 +266,15 @@ struct Viewport {
 
 impl Viewport {
     fn layout(self, dimensions: (f64, f64)) -> io::Result<Layout> {
-        Layout::for_motion(self.left, self.top, self.right, self.bottom, self.dpi, dimensions)
-            .ok_or_else(|| io::Error::other("Invalid monitor layout"))
+        Layout::for_motion(
+            self.left,
+            self.top,
+            self.right,
+            self.bottom,
+            self.dpi,
+            dimensions,
+        )
+        .ok_or_else(|| io::Error::other("Invalid monitor layout"))
     }
 }
 
@@ -286,7 +295,13 @@ fn resolve_viewport(hwnd: Hwnd) -> io::Result<Viewport> {
         };
         checked(GetMonitorInfoW(primary, &mut info))?;
         let r = info.monitor;
-        Ok(Viewport { left: r.left, top: r.top, right: r.right, bottom: r.bottom, dpi: GetDpiForWindow(hwnd) })
+        Ok(Viewport {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            dpi: GetDpiForWindow(hwnd),
+        })
     }
 }
 
@@ -375,7 +390,9 @@ impl Presentation {
         self.resize.retarget(activity.dimensions(), now);
         self.content.retarget(activity, now);
         let layout = self.viewport.layout(self.resize.dimensions(now))?;
-        let pixels = self.content.render(layout, frame, now)
+        let pixels = self
+            .content
+            .render(layout, frame, now)
             .ok_or_else(|| io::Error::other("Invalid capsule size"))?;
         upload(hwnd, layout, &pixels)?;
         self.next_frame = (self.resize.active(now) || self.content.active(now))
@@ -470,7 +487,8 @@ pub fn run() -> io::Result<()> {
         }
         let now = Instant::now();
         let idle = Activity::default();
-        let initial = Presentation::new(hwnd, &idle, now).and_then(|mut display| display.draw(hwnd, &idle, 0, now));
+        let initial = Presentation::new(hwnd, &idle, now)
+            .and_then(|mut display| display.draw(hwnd, &idle, 0, now));
         if let Err(error) = initial {
             DestroyWindow(hwnd);
             return Err(error);
@@ -606,7 +624,10 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                 continue;
             }
 
-            let next = [deadline, animation, display.next_frame].into_iter().flatten().min();
+            let next = [deadline, animation, display.next_frame]
+                .into_iter()
+                .flatten()
+                .min();
             let timeout = next.map_or(INFINITE, |until| {
                 let remaining = until.saturating_duration_since(Instant::now());
                 remaining

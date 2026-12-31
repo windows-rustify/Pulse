@@ -52,13 +52,12 @@ impl Axis {
             )
         };
         let bounded = position.clamp(self.min, self.max);
-        let velocity = if (bounded == self.min && velocity < 0.0)
-            || (bounded == self.max && velocity > 0.0)
-        {
-            0.0
-        } else {
-            velocity
-        };
+        let velocity =
+            if (bounded == self.min && velocity < 0.0) || (bounded == self.max && velocity > 0.0) {
+                0.0
+            } else {
+                velocity
+            };
         (bounded, velocity)
     }
 }
@@ -82,7 +81,8 @@ impl ResizeMotion {
     }
 
     pub fn active(&self, now: Instant) -> bool {
-        self.moving && now.saturating_duration_since(self.start) < Duration::from_millis(RESIZE_DURATION_MS)
+        self.moving
+            && now.saturating_duration_since(self.start) < Duration::from_millis(RESIZE_DURATION_MS)
     }
 
     fn sample(&self, now: Instant) -> ((f64, f64), (f64, f64)) {
@@ -132,18 +132,25 @@ pub struct ContentMotion {
 
 impl ContentMotion {
     pub fn new(target: Activity, now: Instant) -> Self {
-        Self { target, outgoing: Vec::new(), start: now }
+        Self {
+            target,
+            outgoing: Vec::new(),
+            start: now,
+        }
     }
 
     pub fn active(&self, now: Instant) -> bool {
-        !self.outgoing.is_empty() && now.saturating_duration_since(self.start) < Duration::from_millis(CONTENT_MS)
+        !self.outgoing.is_empty()
+            && now.saturating_duration_since(self.start) < Duration::from_millis(CONTENT_MS)
     }
 
     fn progress(&self, now: Instant) -> f64 {
         if !self.active(now) {
             return 1.0;
         }
-        let t = (now.saturating_duration_since(self.start).as_secs_f64() * 1000.0 / CONTENT_MS as f64).clamp(0.0, 1.0);
+        let t = (now.saturating_duration_since(self.start).as_secs_f64() * 1000.0
+            / CONTENT_MS as f64)
+            .clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
@@ -155,7 +162,11 @@ impl ContentMotion {
         for (_, weight) in &mut self.outgoing {
             *weight *= 1.0 - progress;
         }
-        if let Some(index) = self.outgoing.iter().position(|(activity, _)| activity == &self.target) {
+        if let Some(index) = self
+            .outgoing
+            .iter()
+            .position(|(activity, _)| activity == &self.target)
+        {
             self.outgoing[index].1 += progress;
         } else {
             self.outgoing.push((self.target.clone(), progress));
@@ -246,10 +257,10 @@ mod tests {
         assert!(motion.retarget((240, 24), next));
         let after = motion.sample(next);
         for (a, b) in [
-            (before.0.0, after.0.0),
-            (before.0.1, after.0.1),
-            (before.1.0, after.1.0),
-            (before.1.1, after.1.1),
+            (before.0 .0, after.0 .0),
+            (before.0 .1, after.0 .1),
+            (before.1 .0, after.1 .0),
+            (before.1 .1, after.1 .1),
         ] {
             assert!((a - b).abs() < 0.000_001);
         }
@@ -261,7 +272,10 @@ mod tests {
     fn content_fades_and_releases_outgoing_artwork() {
         let start = Instant::now();
         let idle = Activity::default();
-        let expanded = Activity { popup: Some(Popup::Brightness(80)), ..Activity::default() };
+        let expanded = Activity {
+            popup: Some(Popup::Brightness(80)),
+            ..Activity::default()
+        };
         let layout = Layout::for_activity(0, 0, 1920, 1080, 96, &expanded).unwrap();
         let mut content = ContentMotion::new(idle.clone(), start);
         content.retarget(&expanded, start);
@@ -274,7 +288,10 @@ mod tests {
         for (a, b) in halfway.iter().zip(interrupted) {
             assert!((i32::from((*a & 255) as u8) - i32::from((b & 255) as u8)).abs() <= 1);
         }
-        assert_eq!(content.render(layout, 0, at(start, 180)), idle.render(layout, 0));
+        assert_eq!(
+            content.render(layout, 0, at(start, 180)),
+            idle.render(layout, 0)
+        );
         assert!(!content.active(at(start, 180)));
         assert!(content.outgoing.is_empty());
     }
@@ -284,11 +301,34 @@ mod tests {
         let start = Instant::now();
         let states = [
             Activity::default(),
-            Activity { popup: Some(Popup::Brightness(50)), ..Activity::default() },
-            Activity { popup: Some(Popup::Lock(LockKey::Caps, true)), ..Activity::default() },
-            Activity { music: true, ..Activity::default() },
-            Activity { privacy: Privacy { camera: true, mic: true }, ..Activity::default() },
-            Activity { music: true, privacy: Privacy { camera: true, mic: true }, popup: Some(Popup::Lock(LockKey::Num, false)), ..Activity::default() },
+            Activity {
+                popup: Some(Popup::Brightness(50)),
+                ..Activity::default()
+            },
+            Activity {
+                popup: Some(Popup::Lock(LockKey::Caps, true)),
+                ..Activity::default()
+            },
+            Activity {
+                music: true,
+                ..Activity::default()
+            },
+            Activity {
+                privacy: Privacy {
+                    camera: true,
+                    mic: true,
+                },
+                ..Activity::default()
+            },
+            Activity {
+                music: true,
+                privacy: Privacy {
+                    camera: true,
+                    mic: true,
+                },
+                popup: Some(Popup::Lock(LockKey::Num, false)),
+                ..Activity::default()
+            },
         ];
         for dpi in [96, 120, 144, 192, 768] {
             let idle = Layout::for_activity(-1920, -100, 0, 980, dpi, &states[0]).unwrap();
@@ -310,12 +350,18 @@ mod tests {
                             let left = (layout.width - layout.idle_width) / 2;
                             for y in 0..layout.idle_height {
                                 for x in left..left + layout.idle_width {
-                                    assert_eq!(pixels[(y * layout.width + x) as usize] & 0x00ff_ffff, 0);
+                                    assert_eq!(
+                                        pixels[(y * layout.width + x) as usize] & 0x00ff_ffff,
+                                        0
+                                    );
                                 }
                             }
                         }
                     }
-                    assert_eq!(motion.dimensions(at(start, 320)), (f64::from(to.dimensions().0), f64::from(to.dimensions().1)));
+                    assert_eq!(
+                        motion.dimensions(at(start, 320)),
+                        (f64::from(to.dimensions().0), f64::from(to.dimensions().1))
+                    );
                 }
             }
         }
