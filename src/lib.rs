@@ -148,28 +148,12 @@ impl Layout {
                 let bar_width = (width / 2).max(bar_height);
                 let bar_x = (width - bar_width) / 2;
                 let bar_y = self.idle_height + (added - bar_height) / 2;
-                draw_capsule(
-                    &mut pixels,
-                    width,
-                    bar_x,
-                    bar_y,
-                    bar_width,
-                    bar_height,
-                    65,
-                );
+                draw_capsule(&mut pixels, width, bar_x, bar_y, bar_width, bar_height, 65);
                 let filled = (bar_width * u32::from(volume.displayed_percent()) + 50) / 100;
                 if filled != 0 {
                     // At very low volumes a narrow fill has a proportionally
                     // smaller radius, but still occupies its proper fraction.
-                    draw_capsule(
-                        &mut pixels,
-                        width,
-                        bar_x,
-                        bar_y,
-                        filled,
-                        bar_height,
-                        235,
-                    );
+                    draw_capsule(&mut pixels, width, bar_x, bar_y, filled, bar_height, 235);
                 }
             }
         }
@@ -197,9 +181,7 @@ fn draw_capsule(
             let px0 = i64::from(x) * 8;
             let py0 = i64::from(y) * 8;
             let mut covered = 0u32;
-            if (px0 >= radius && px0 + 8 <= far_x)
-                || (py0 >= radius && py0 + 8 <= far_y)
-            {
+            if (px0 >= radius && px0 + 8 <= far_x) || (py0 >= radius && py0 + 8 <= far_y) {
                 covered = 16;
             } else {
                 for sy in [1, 3, 5, 7] {
@@ -264,8 +246,7 @@ mod tests {
         assert!(Layout::for_monitor(0, 0, 0, 100, 96, false).is_none());
         assert!(Layout::for_monitor(0, 0, 100, 100, 0, false).is_none());
         let clamped =
-            Layout::for_monitor(i32::MIN, i32::MIN, i32::MAX, i32::MAX, u32::MAX, true)
-                .unwrap();
+            Layout::for_monitor(i32::MIN, i32::MIN, i32::MAX, i32::MAX, u32::MAX, true).unwrap();
         assert_eq!(clamped.width, VOLUME_WIDTH_DIP * 8);
     }
 

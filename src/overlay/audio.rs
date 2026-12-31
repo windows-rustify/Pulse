@@ -259,11 +259,21 @@ unsafe extern "system" fn query(this: Raw, iid: *const Guid, out: *mut Raw) -> H
 }
 
 unsafe extern "system" fn add_ref(this: Raw) -> u32 {
-    unsafe { (*this.cast::<Callback>()).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    unsafe {
+        (*this.cast::<Callback>())
+            .refs
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
 }
 
 unsafe extern "system" fn release(this: Raw) -> u32 {
-    let left = unsafe { (*this.cast::<Callback>()).refs.fetch_sub(1, Ordering::AcqRel) - 1 };
+    let left = unsafe {
+        (*this.cast::<Callback>())
+            .refs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1
+    };
     if left == 0 {
         // SAFETY: the last COM reference uniquely owns the allocation.
         unsafe { drop(Box::from_raw(this.cast::<Callback>())) };
@@ -275,7 +285,14 @@ unsafe extern "system" fn notify(this: Raw, _data: Raw) -> Hr {
     // Only an integer generation is posted; actual level is queried later
     // on the GUI thread. No borrowed COM pointer crosses the message queue.
     let callback = unsafe { &*this.cast::<Callback>() };
-    unsafe { PostMessageW(callback.hwnd as Raw, WM_AUDIO_VOLUME, callback.generation, 0) };
+    unsafe {
+        PostMessageW(
+            callback.hwnd as Raw,
+            WM_AUDIO_VOLUME,
+            callback.generation,
+            0,
+        )
+    };
     S_OK
 }
 
@@ -288,12 +305,7 @@ unsafe extern "system" fn added_or_removed(_this: Raw, _id: *const u16) -> Hr {
 unsafe extern "system" fn property_changed(_this: Raw, _id: *const u16, _key: PropertyKey) -> Hr {
     S_OK
 }
-unsafe extern "system" fn default_changed(
-    this: Raw,
-    flow: i32,
-    role: i32,
-    _id: *const u16,
-) -> Hr {
+unsafe extern "system" fn default_changed(this: Raw, flow: i32, role: i32, _id: *const u16) -> Hr {
     if flow == E_RENDER && role == E_CONSOLE {
         let callback = unsafe { &*this.cast::<Callback>() };
         unsafe { PostMessageW(callback.hwnd as Raw, WM_AUDIO_DEVICE, 0, 0) };
@@ -358,10 +370,10 @@ impl Drop for DeviceNotifications {
         // Keep the client's own callback reference until unregister returns;
         // IMMDeviceEnumerator does not necessarily hold an AddRef.
         unsafe {
-            (self.enumerator.table::<EnumeratorVtable>().unregister_notification)(
-                self.enumerator.0,
-                self.callback.0,
-            )
+            (self
+                .enumerator
+                .table::<EnumeratorVtable>()
+                .unregister_notification)(self.enumerator.0, self.callback.0)
         };
     }
 }
@@ -423,11 +435,10 @@ impl AudioMonitor {
         unsafe {
             let enumerator = &self.notifications.enumerator;
             let mut raw = ptr::null_mut();
-            let hr = (enumerator.table::<EnumeratorVtable>().get_default_audio_endpoint)(
-                enumerator.0,
-                E_RENDER,
-                E_CONSOLE,
-                &mut raw,
+            let hr = (enumerator
+                .table::<EnumeratorVtable>()
+                .get_default_audio_endpoint)(
+                enumerator.0, E_RENDER, E_CONSOLE, &mut raw
             );
             let device = ComPtr::from_result(hr, raw)?;
             raw = ptr::null_mut();
@@ -440,7 +451,9 @@ impl AudioMonitor {
             );
             let volume = ComPtr::from_result(hr, raw)?;
             let callback = Callback::allocate(self.hwnd, self.generation, false);
-            check((volume.table::<VolumeVtable>().register)(volume.0, callback.0))?;
+            check((volume.table::<VolumeVtable>().register)(
+                volume.0, callback.0,
+            ))?;
             let mut endpoint = Endpoint {
                 volume,
                 callback,

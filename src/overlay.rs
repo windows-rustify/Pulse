@@ -7,13 +7,15 @@ mod system;
 use audio::{AudioMonitor, WM_AUDIO_DEVICE, WM_AUDIO_VOLUME};
 use media::{MediaWatch, WM_MEDIA};
 use pulse::{Activity, Layout, Popup, VOLUME_HOLD_MS};
-use system::{BrightnessSubscription, Locks, PrivacyWatch, WM_BRIGHTNESS, WM_INPUT, WM_POWERBROADCAST};
 use std::{
     ffi::c_void,
     io,
     mem::size_of,
     ptr,
     time::{Duration, Instant},
+};
+use system::{
+    BrightnessSubscription, Locks, PrivacyWatch, WM_BRIGHTNESS, WM_INPUT, WM_POWERBROADCAST,
 };
 
 type Handle = *mut c_void;
@@ -488,7 +490,9 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
             }
             if animation.is_some_and(|until| now >= until) {
                 frame = frame.wrapping_add(1);
-                animation = activity.music.then(|| now + Duration::from_millis(FRAME_MS));
+                animation = activity
+                    .music
+                    .then(|| now + Duration::from_millis(FRAME_MS));
                 dirty = true;
             }
             if dirty {
@@ -516,10 +520,12 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                             let value = msg.wparam as u8;
                             let old = brightness_baseline.replace(value);
                             // Registration delivers an initial value; don't pop on launch.
-                            old.filter(|old| *old != value).map(|_| Popup::Brightness(value))
+                            old.filter(|old| *old != value)
+                                .map(|_| Popup::Brightness(value))
                         }
                         WM_INPUT => {
-                            let result = locks.as_mut()
+                            let result = locks
+                                .as_mut()
                                 .and_then(|keys| keys.input(msg.lparam as Handle))
                                 .map(|(key, on)| Popup::Lock(key, on));
                             // DefWindowProc performs required raw input cleanup.
@@ -544,7 +550,8 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                                 activity.artwork = snapshot.artwork;
                                 if activity.music && !was_playing {
                                     frame = 0;
-                                    animation = Some(Instant::now() + Duration::from_millis(FRAME_MS));
+                                    animation =
+                                        Some(Instant::now() + Duration::from_millis(FRAME_MS));
                                 } else if !activity.music {
                                     animation = None;
                                     frame = 0;
@@ -579,13 +586,20 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
             };
             let timeout = next.map_or(INFINITE, |until| {
                 let remaining = until.saturating_duration_since(Instant::now());
-                remaining.as_millis().saturating_add(1).min(u128::from(u32::MAX - 1)) as u32
+                remaining
+                    .as_millis()
+                    .saturating_add(1)
+                    .min(u128::from(u32::MAX - 1)) as u32
             });
             let handle = privacy.as_ref().map_or(NULL, PrivacyWatch::handle);
             let count = (!handle.is_null()) as u32;
             let handles: *const Handle = if count == 0 { ptr::null() } else { &handle };
             let result = MsgWaitForMultipleObjectsEx(
-                count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+                count,
+                handles,
+                timeout,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
             );
             if result == WAIT_FAILED {
                 return Err(io::Error::last_os_error());
@@ -594,7 +608,10 @@ fn message_loop(hwnd: Hwnd) -> io::Result<()> {
                 // A completed registry subscription is rearmed before reading,
                 // so changes racing the snapshot signal the next wait.
                 let next = if privacy.as_ref().is_some_and(PrivacyWatch::arm) {
-                    privacy.as_ref().map(PrivacyWatch::snapshot).unwrap_or_default()
+                    privacy
+                        .as_ref()
+                        .map(PrivacyWatch::snapshot)
+                        .unwrap_or_default()
                 } else {
                     privacy = None;
                     pulse::Privacy::default()
